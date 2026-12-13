@@ -106,7 +106,7 @@ def format_duration(total_sec):
 
 def fetch_spools():
     try:
-        req = urllib.request.Request(f"{SPOOLMAN_URL}/spool", headers={"Accept": "application/json"})
+        req = urllib.request.Request(f"{SPOOLMAN_URL}/spool?allow_archived=true", headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         spools = {}
