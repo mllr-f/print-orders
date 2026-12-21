@@ -76,6 +76,20 @@ def hide_job(job_key):
         json.dump(sorted(hidden), f, indent=2, ensure_ascii=False)
 
 
+def hide_jobs(keys):
+    hidden = load_hidden_jobs()
+    hidden.update(k for k in keys if k)
+    with open(HIDDEN_PATH, "w", encoding="utf-8") as f:
+        json.dump(sorted(hidden), f, indent=2, ensure_ascii=False)
+
+
+def unhide_jobs(keys):
+    hidden = load_hidden_jobs()
+    hidden.difference_update(keys)
+    with open(HIDDEN_PATH, "w", encoding="utf-8") as f:
+        json.dump(sorted(hidden), f, indent=2, ensure_ascii=False)
+
+
 def reset_all_history():
     with open(JOBS_PATH, "w", encoding="utf-8") as f:
         f.write("")
@@ -120,7 +134,9 @@ def fetch_spools():
             mat = fil.get("material", "")
             name = fil.get("name", f"Spule #{sid}")
             label = f"#{sid} {vendor} {name} ({mat})".strip()
-            spools[sid] = {"per_g": per_g, "label": label, "has_price": price is not None}
+            short = f"#{sid} {name}" + (f" · {mat}" if mat else "")
+            color = (fil.get("color_hex") or "")[:6]
+            spools[sid] = {"per_g": per_g, "label": label, "has_price": price is not None, "short": short, "color": color}
         return spools
     except Exception:
         return {}
@@ -174,6 +190,7 @@ def parse_jobs(kwh_price, printer_watts):
             total_g = 0.0
             fil_cost = 0.0
             spool_labels = []
+            spool_items = []
             missing_price = False
 
             for u in j.get("used") or []:
@@ -184,10 +201,12 @@ def parse_jobs(kwh_price, printer_watts):
                 if info:
                     fil_cost += g * info["per_g"]
                     spool_labels.append(f"{info['label']} ({g:.1f}g)")
+                    spool_items.append({"color": info["color"], "text": info["short"], "g": g})
                     if not info["has_price"]:
                         missing_price = True
                 else:
                     spool_labels.append(f"Spule #{sid if sid is not None else '?'} ({g:.1f}g)")
+                    spool_items.append({"color": "", "text": f"Spule #{sid if sid is not None else '?'}", "g": g})
                     missing_price = True
 
             power_cost = (duration_h * (printer_watts / 1000.0)) * kwh_price
@@ -203,6 +222,7 @@ def parse_jobs(kwh_price, printer_watts):
                 "duration_str": duration_str,
                 "grams": total_g,
                 "spools": ", ".join(spool_labels) if spool_labels else "-",
+                "spool_items": spool_items,
                 "fil_cost": fil_cost,
                 "power_cost": power_cost,
                 "total_cost": fil_cost + power_cost,
@@ -211,6 +231,250 @@ def parse_jobs(kwh_price, printer_watts):
 
     rows.reverse()
     return rows
+
+
+import re as _re
+from datetime import timedelta
+
+MONTHS_DE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
+_HEX6 = _re.compile(r"^[0-9a-fA-F]{6}$")
+
+EXTRA_CSS = (
+    "  th, td { padding: 7px 10px; }\n"
+    "  tbody tr:hover { background: #263244; }\n"
+    "  .proj-form input { background: transparent; border-color: transparent; width: 130px; }\n"
+    "  tr:hover .proj-form input, .proj-form input:focus { background: #111827; border-color: #374151; }\n"
+    "  .proj-form input::placeholder { color: #6b7280; }\n"
+    "  .del-btn { opacity: 0; transition: opacity .12s; }\n"
+    "  tr:hover .del-btn, .del-btn:focus { opacity: 1; }\n"
+    "  @media (hover: none) { .del-btn { opacity: 1; } }\n"
+    "  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; border: 1px solid #6b7280; vertical-align: middle; }\n"
+    "  .sp { white-space: normal; }\n"
+    "  .tgroup { margin-bottom: 12px; border: 1px solid #374151; border-radius: 10px; overflow: hidden; background: #1f2937; }\n"
+    "  .tgroup > summary { cursor: pointer; list-style: none; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 16px; background: #0f172a; font-weight: 700; }\n"
+    "  .tgroup > summary::-webkit-details-marker { display: none; }\n"
+    "  .gt::before { content: '\\25B8  '; color: #9ca3af; }\n"
+    "  .tgroup[open] .gt::before { content: '\\25BE  '; }\n"
+    "  .gm { color: #9ca3af; font-weight: 400; font-size: 0.85rem; }\n"
+    "  .gm strong { color: #34d399; }\n"
+    "  .tgroup table { border-radius: 0; }\n"
+    "  .searchbox { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 220px; }\n"
+    "  .searchbox input { flex: 1; max-width: 340px; background: #1f2937; color: #f3f4f6; border: 1px solid #4b5563; border-radius: 7px; padding: 6px 10px; font-size: 0.88rem; }\n"
+    "  .mini { background: #1f2937; color: #9ca3af; border: 1px solid #4b5563; border-radius: 7px; padding: 6px 10px; font-size: 0.82rem; cursor: pointer; }\n"
+    "  .mini:hover { color: #f3f4f6; }\n"
+    "  tr.bundle { cursor: pointer; background: #222c3d; }\n"
+    "  tr.bundle td:nth-child(3)::before { content: '\\25B8  '; color: #9ca3af; }\n"
+    "  tr.bundle.open td:nth-child(3)::before { content: '\\25BE  '; }\n"
+    "  tr.bchild { display: none; }\n"
+    "  tr.bchild.show { display: table-row; }\n"
+    "  tr.bchild td { background: #18212f; font-size: 0.85rem; }\n"
+    "  tr.bchild td:first-child { padding-left: 26px; }\n"
+    "  td:nth-child(2), td:nth-child(3), td:nth-child(7) { overflow-wrap: anywhere; }\n"
+    "  td:nth-child(2) { max-width: 150px; }\n"
+    "  .tgroup { overflow-x: auto; }\n"
+    "  tr.pbundle { cursor: pointer; background: #1c2a44; }\n"
+    "  tr.pbundle td:nth-child(2)::before { content: '\\25B8  '; color: #9ca3af; }\n"
+    "  tr.pbundle.open td:nth-child(2)::before { content: '\\25BE  '; }\n"
+    "  tr.phide { display: none !important; }\n"
+    "  body.searching tr.phide:not(.bchild):not([style*='display: none']) { display: table-row !important; }\n"
+    "  tr[data-p] td:first-child { padding-left: 26px; }\n"
+    "  td:first-child { position: relative; }\n"
+    "  .rowsel, .grpsel { display: none; position: absolute; left: 8px; top: 11px; margin: 0; cursor: pointer; }\n"
+    "  body.selmode .rowsel, body.selmode .grpsel { display: block; }\n"
+    "  body.selmode td:first-child { padding-left: 30px; }\n"
+    "  body.selmode tr[data-p] td:first-child, body.selmode tr.bchild td:first-child { padding-left: 46px; }\n"
+    "  .mini.on { background: #3b82f6; color: #fff; border-color: #3b82f6; }\n"
+    "  .dt { display: inline-block; }\n"
+    "  .selbar { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; background: #0f172a; border: 1px solid #3b82f6; border-radius: 10px; padding: 10px 16px; box-shadow: 0 6px 24px rgba(0,0,0,.5); z-index: 20; }\n"
+    "  .selbar[hidden] { display: none; }\n"
+    "  .selbar form { display: flex; gap: 12px; align-items: center; margin: 0; }\n"
+)
+
+EXTRA_JS = (
+    "(function(){\n"
+    "  var q = document.getElementById('q');\n"
+    "  var groups = [].slice.call(document.querySelectorAll('details.tgroup'));\n"
+    "  function key(d){ return 'hist:' + d.getAttribute('data-gid'); }\n"
+    "  function want(d){ var v = null; try { v = localStorage.getItem(key(d)); } catch(e) {} if (v === '1') return true; if (v === '0') return false; return d.hasAttribute('data-open'); }\n"
+    "  function save(d, on){ try { localStorage.setItem(key(d), on ? '1' : '0'); } catch(e) {} }\n"
+    "  groups.forEach(function(d){ d.open = want(d); d.querySelector('summary').addEventListener('click', function(){ save(d, !d.open); }); });\n"
+    "  function apply(){\n"
+    "    var t = q.value.trim().toLowerCase();\n"
+    "    document.body.classList.toggle('searching', !!t);\n"
+    "    document.querySelectorAll('tr[data-search]').forEach(function(r){ r.style.display = (!t || r.getAttribute('data-search').indexOf(t) > -1) ? '' : 'none'; });\n"
+    "    document.querySelectorAll('details.tgroup, .group-box').forEach(function(c){\n"
+    "      var all = c.querySelectorAll('tr[data-search]'); if (!all.length) return;\n"
+    "      var vis = 0; all.forEach(function(r){ if (r.style.display !== 'none') vis++; });\n"
+    "      c.style.display = (!t || vis > 0) ? '' : 'none';\n"
+    "      if (c.tagName === 'DETAILS') { c.open = t ? vis > 0 : want(c); }\n"
+    "    });\n"
+    "  }\n"
+    "  document.querySelectorAll('tr.bundle').forEach(function(b){ b.addEventListener('click', function(){ var id = b.getAttribute('data-bid'); var on = !b.classList.contains('open'); b.classList.toggle('open', on); document.querySelectorAll('tr.bchild[data-b=' + id + ']').forEach(function(r){ r.classList.toggle('show', on); }); }); });\n"
+    "  document.querySelectorAll('tr[data-p]').forEach(function(r){ r.classList.add('phide'); });\n"
+    "  document.querySelectorAll('tr.pbundle').forEach(function(b){ b.addEventListener('click', function(){ var id = b.getAttribute('data-pid'); var on = !b.classList.contains('open'); b.classList.toggle('open', on); document.querySelectorAll('tr[data-p=' + id + ']').forEach(function(r){ r.classList.toggle('phide', !on); }); }); });\n"
+    "  function selRows(){ return [].slice.call(document.querySelectorAll('input.rowsel:checked')); }\n"
+    "  function updBar(){ var rs = selRows(), sum = 0; rs.forEach(function(c){ sum += parseFloat(c.getAttribute('data-cost')) || 0; }); document.getElementById('selbar').hidden = rs.length === 0; document.getElementById('selinfo').textContent = rs.length + ' ausgewählt · ' + sum.toFixed(2) + ' €'; }\n"
+    "  document.querySelectorAll('input.rowsel').forEach(function(c){ c.addEventListener('change', updBar); });\n"
+    "  document.querySelectorAll('input.grpsel').forEach(function(g){ g.addEventListener('click', function(e){ e.stopPropagation(); }); g.addEventListener('change', function(){ var tr = g.closest('tr'); var id = tr.getAttribute('data-bid'); var sel = id ? 'tr.bchild[data-b=' + id + '] input.rowsel' : 'tr[data-p=' + tr.getAttribute('data-pid') + '] input.rowsel'; document.querySelectorAll(sel).forEach(function(c){ if (c.closest('tr').style.display !== 'none') c.checked = g.checked; }); updBar(); }); });\n"
+    "  document.getElementById('selclear').addEventListener('click', function(){ document.querySelectorAll('input.rowsel, input.grpsel').forEach(function(c){ c.checked = false; }); updBar(); });\n"
+    "  document.getElementById('selform').addEventListener('submit', function(e){ var rs = selRows(); if (!rs.length) { e.preventDefault(); return; } var sum = 0; rs.forEach(function(c){ sum += parseFloat(c.getAttribute('data-cost')) || 0; }); if (!confirm(rs.length + ' Einträge (' + sum.toFixed(2) + ' €) aus der Liste entfernen? Die All-Time-Statistik bleibt erhalten, unter Ausgeblendete lassen sie sich wiederherstellen.')) { e.preventDefault(); return; } var f = e.target; f.querySelectorAll('input[name=job_key]').forEach(function(x){ x.remove(); }); rs.forEach(function(c){ var h = document.createElement('input'); h.type = 'hidden'; h.name = 'job_key'; h.value = c.value; f.appendChild(h); }); });\n"
+    "  document.getElementById('selmode').addEventListener('click', function(){ var on = !document.body.classList.contains('selmode'); document.body.classList.toggle('selmode', on); this.classList.toggle('on', on); this.textContent = on ? 'Auswahl beenden' : 'Auswählen'; if (!on) { document.querySelectorAll('input.rowsel, input.grpsel').forEach(function(c){ c.checked = false; }); updBar(); } });\n"
+    "  q.addEventListener('input', apply);\n"
+    "  document.getElementById('expand').addEventListener('click', function(){ groups.forEach(function(d){ d.open = true; save(d, true); }); });\n"
+    "  document.getElementById('collapse').addEventListener('click', function(){ groups.forEach(function(d){ d.open = false; save(d, false); }); });\n"
+    "})();\n"
+)
+
+
+def _parse_start(s):
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def group_rows_by_time(rows, now=None):
+    now = now or datetime.now()
+    cutoff = now - timedelta(days=7)
+    recent, months, unknown = [], {}, []
+    for r in rows:
+        t = _parse_start(r.get("start", ""))
+        if t is None:
+            unknown.append(r)
+        elif t >= cutoff:
+            recent.append(r)
+        else:
+            months.setdefault((t.year, t.month), []).append(r)
+    groups = []
+    if recent:
+        groups.append(("Letzte 7 Tage", recent, True))
+    for ym in sorted(months, reverse=True):
+        label = f"{MONTHS_DE[ym[1] - 1]} {ym[0]}"
+        if ym == (now.year, now.month):
+            label += " (älter als 7 Tage)"
+        groups.append((label, months[ym], False))
+    if unknown:
+        groups.append(("Ohne Datum", unknown, False))
+    return groups
+
+
+def render_bundle(items, b):
+    first = items[0]
+    starts = sorted(x["start"] for x in items)
+    statuses = {x["status"] for x in items}
+    if len(statuses) == 1:
+        st = next(iter(statuses))
+        cls = "ok" if st == "FINISH" else "fail"
+        badge = f"<span class='badge {cls}'>{html.escape(st)}</span>"
+    else:
+        badge = "<span class='badge fail'>gemischt</span>"
+    dur = format_duration(sum(x["duration_sec"] for x in items))
+    g = sum(x["grams"] for x in items)
+    fc = sum(x["fil_cost"] for x in items)
+    pc = sum(x["power_cost"] for x in items)
+    tc = sum(x["total_cost"] for x in items)
+    warn = " ⚠️" if any(x["missing_price"] for x in items) else ""
+    search = html.escape(f"{first['name']} {first['project']} {first['spools']}".lower(), quote=True)
+    return (
+        f"<tr class='bundle' data-bid='{b}' data-search='{search}'>"
+        f"<td><input type='checkbox' class='grpsel' title='Alle auswählen'><span class='dt'>{html.escape(starts[-1])}</span><br><span class='muted'>seit {html.escape(starts[0][:10])}</span></td>"
+        f"<td style='color:#93c5fd'>{html.escape(first['project'])}</td>"
+        f"<td><strong>{len(items)}× {html.escape(first['name'])}</strong></td>"
+        f"<td>{badge}</td><td>{html.escape(dur)}</td><td>{g:.2f} g</td>"
+        f"<td class='muted'>{render_spools_html(first.get('spool_items') or [])}{warn}</td>"
+        f"<td>{fc:.2f} €</td><td>{pc:.2f} €</td><td><strong>{tc:.2f} €</strong></td><td></td></tr>"
+    )
+
+
+def _model_parts(rows_, row_fn, ids):
+    order, buckets = [], {}
+    for x in rows_:
+        k = (x["name"], x["project"], tuple(i["text"] for i in (x.get("spool_items") or [])))
+        if k not in buckets:
+            buckets[k] = []
+            order.append(k)
+        buckets[k].append(x)
+    parts = []
+    for k in order:
+        items = buckets[k]
+        if len(items) == 1:
+            parts.append(row_fn(items[0]))
+            continue
+        ids[0] += 1
+        b = "b%d" % ids[0]
+        parts.append(render_bundle(items, b))
+        for x in items:
+            parts.append(row_fn(x).replace("<tr data-search=", '<tr class="bchild" data-b="%s" data-search=' % b, 1))
+    return parts, len(order)
+
+
+def render_project_bundle(items, pid, n_models):
+    starts = sorted(x["start"] for x in items)
+    fails = sum(1 for x in items if x["status"] != "FINISH")
+    badge = f"<span class='badge fail'>{fails} fehlgeschlagen</span>" if fails else ""
+    dur = format_duration(sum(x["duration_sec"] for x in items))
+    g = sum(x["grams"] for x in items)
+    fc = sum(x["fil_cost"] for x in items)
+    pc = sum(x["power_cost"] for x in items)
+    tc = sum(x["total_cost"] for x in items)
+    warn = " ⚠️" if any(x["missing_price"] for x in items) else ""
+    proj = items[0]["project"]
+    search = html.escape((proj + " " + " ".join(sorted({x["name"] for x in items})) + " " + " ".join(x["spools"] for x in items)).lower(), quote=True)
+    return (
+        f"<tr class='pbundle' data-pid='{pid}' data-search='{search}'>"
+        f"<td><input type='checkbox' class='grpsel' title='Alle auswählen'><span class='dt'>{html.escape(starts[-1])}</span><br><span class='muted'>seit {html.escape(starts[0][:10])}</span></td>"
+        f"<td style='color:#93c5fd'><strong>{html.escape(proj)}</strong></td>"
+        f"<td><strong>{len(items)} Drucke · {n_models} Modelle</strong>{warn}</td>"
+        f"<td>{badge}</td><td>{html.escape(dur)}</td><td>{g:.2f} g</td><td></td>"
+        f"<td>{fc:.2f} €</td><td>{pc:.2f} €</td><td><strong>{tc:.2f} €</strong></td><td></td></tr>"
+    )
+
+
+def render_time_groups(groups, row_fn, table_header):
+    out = []
+    ids = [0]
+    pcount = 0
+    for label, grp, is_open in groups:
+        g = sum(x["grams"] for x in grp)
+        c = sum(x["total_cost"] for x in grp)
+        order, buckets = [], {}
+        for x in grp:
+            k = x["project"] or ""
+            if k not in buckets:
+                buckets[k] = []
+                order.append(k)
+            buckets[k].append(x)
+        parts = []
+        for k in order:
+            items = buckets[k]
+            sub, n_models = _model_parts(items, row_fn, ids)
+            if k and n_models >= 2:
+                pcount += 1
+                pid = "p%d" % pcount
+                parts.append(render_project_bundle(items, pid, n_models))
+                parts.extend(p_.replace("<tr", '<tr data-p="%s"' % pid, 1) for p_ in sub)
+            else:
+                parts.extend(sub)
+        inner = "".join(parts)
+        attrs = " open data-open='1'" if is_open else ""
+        out.append(
+            f"<details class='tgroup' data-gid='{html.escape(label, quote=True)}'{attrs}>"
+            f"<summary><span class='gt'>{html.escape(label)}</span>"
+            f"<span class='gm'>{len(grp)} Drucke · {g:.1f} g · <strong>{c:.2f} €</strong></span></summary>"
+            f"<table>{table_header}<tbody>{inner}</tbody></table></details>"
+        )
+    return "".join(out)
+
+
+def render_spools_html(items):
+    multi = len(items) > 1
+    parts = []
+    for it in items:
+        color = it.get("color") or ""
+        dot = f"<span class='dot' style='background:#{color}'></span>" if _HEX6.match(color) else ""
+        txt = html.escape(it["text"]) + (f" · {it['g']:.1f} g" if multi else "")
+        parts.append(f"<span class='sp'>{dot}{txt}</span>")
+    return "<br>".join(parts) if parts else "-"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -228,6 +492,10 @@ class Handler(BaseHTTPRequestHandler):
             job_key = params.get("job_key", [""])[0]
             if job_key:
                 hide_job(job_key)
+        elif self.path == "/delete_many":
+            hide_jobs(params.get("job_key", []))
+        elif self.path == "/restore":
+            unhide_jobs(params.get("job_key", []))
         elif self.path == "/reset":
             reset_all_history()
             redirect_to = "/"
@@ -254,9 +522,12 @@ class Handler(BaseHTTPRequestHandler):
         safe_key = html.escape(r["job_key"], quote=True)
         safe_proj = html.escape(r["project"], quote=True)
         safe_redir = html.escape(current_url, quote=True)
+        search = html.escape(f"{r['name']} {r['project']} {r['spools']}".lower(), quote=True)
+        spool_title = html.escape(r["spools"], quote=True)
+        spools_html = render_spools_html(r.get("spool_items") or [])
         return f"""
-        <tr>
-          <td>{html.escape(r['start'])}</td>
+        <tr data-search="{search}">
+          <td><input type="checkbox" class="rowsel" value="{safe_key}" data-cost="{r['total_cost']:.4f}" title="Auswählen"><span class="dt">{html.escape(r['start'])}</span></td>
           <td>
             <form method="post" action="/project" class="proj-form">
               <input type="hidden" name="job_key" value="{safe_key}">
@@ -268,7 +539,7 @@ class Handler(BaseHTTPRequestHandler):
           <td><span class="badge {badge}">{html.escape(r['status'])}</span></td>
           <td>{html.escape(r['duration_str'])}</td>
           <td>{r['grams']:.2f} g</td>
-          <td class="muted">{html.escape(r['spools'])}{warn}</td>
+          <td class="muted" title="{spool_title}">{spools_html}{warn}</td>
           <td>{r['fil_cost']:.2f} €</td>
           <td>{r['power_cost']:.2f} €</td>
           <td><strong>{r['total_cost']:.2f} €</strong></td>
@@ -310,6 +581,39 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(buf.getvalue().encode("utf-8-sig"))
             return
 
+        if parsed.path == "/hidden":
+            hidden_rows = [r for r in all_rows if r["hidden"]]
+            trs = []
+            for r in hidden_rows:
+                trs.append(
+                    "<tr><td><input type='checkbox' class='hsel' name='job_key' value='" + html.escape(r["job_key"], quote=True) + "'></td>"
+                    f"<td>{html.escape(r['start'])}</td><td>{html.escape(r['project'])}</td><td>{html.escape(r['name'])}</td>"
+                    f"<td>{html.escape(r['status'])}</td><td>{r['grams']:.1f} g</td><td>{r['total_cost']:.2f} €</td></tr>"
+                )
+            page_h = (
+                "<!doctype html><html lang='de'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Ausgeblendete Drucke</title>"
+                "<style>body{font-family:system-ui,sans-serif;background:#111827;color:#f3f4f6;margin:0;padding:24px}.wrap{max-width:1100px;margin:0 auto}"
+                "table{width:100%;border-collapse:collapse;background:#1f2937}th,td{padding:8px 10px;text-align:left;border-bottom:1px solid #374151;font-size:.9rem}th{background:#0f172a;color:#9ca3af}"
+                "a{color:#93c5fd;text-decoration:none}button{background:#3b82f6;color:#fff;border:0;border-radius:7px;padding:8px 14px;font-weight:600;cursor:pointer}"
+                "button.sec{background:#1f2937;color:#9ca3af;border:1px solid #4b5563}.bar{display:flex;gap:10px;align-items:center;margin:14px 0}.muted{color:#9ca3af}</style></head><body><div class='wrap'>"
+                "<h1 style='font-size:1.4rem'>Ausgeblendete Drucke</h1><a href='/'>← Zurück zur Historie</a>"
+                f"<p class='muted'>{len(hidden_rows)} ausgeblendet. Sie zählen weiterhin in der All-Time-Statistik.</p>"
+                "<form method='post' action='/restore'><input type='hidden' name='redirect' value='/hidden'>"
+                "<div class='bar'><button type='submit'>Ausgewählte wiederherstellen</button>"
+                "<button type='button' class='sec' id='all'>Alle auswählen</button></div>"
+                "<table><thead><tr><th></th><th>Start</th><th>Projekt</th><th>Modell</th><th>Status</th><th>Gewicht</th><th>Gesamt</th></tr></thead><tbody>"
+                + ("".join(trs) if trs else "<tr><td colspan='7'>Keine ausgeblendeten Drucke.</td></tr>")
+                + "</tbody></table></form></div>"
+                "<script>document.getElementById('all').onclick=function(){[].forEach.call(document.querySelectorAll('.hsel'),function(c){c.checked=true;});};</script>"
+                "</body></html>"
+            )
+            data_h = page_h.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data_h)
+            return
+
         distinct_projects = sorted({r["project"] for r in visible_rows if r["project"]})
         datalist_html = "".join(f'<option value="{html.escape(p, quote=True)}">' for p in distinct_projects)
 
@@ -341,6 +645,11 @@ class Handler(BaseHTTPRequestHandler):
         sum_fil = sum(r["fil_cost"] for r in stat_rows)
         sum_pwr = sum(r["power_cost"] for r in stat_rows)
         sum_tot = sum(r["total_cost"] for r in stat_rows)
+        _cut30 = datetime.now() - timedelta(days=30)
+        _r30 = [r for r in stat_rows if (_parse_start(r.get("start", "")) or datetime.min) >= _cut30]
+        n30 = len(_r30)
+        g30 = sum(r["grams"] for r in _r30)
+        c30 = sum(r["total_cost"] for r in _r30)
         current_url = self.path if self.path.startswith("/") else "/"
         table_header = "<thead><tr><th>Start</th><th>Projekt</th><th>Modell</th><th>Status</th><th>Dauer</th><th>Gewicht</th><th>Spule(n)</th><th>Filament</th><th>Strom</th><th>Gesamt</th><th></th></tr></thead>"
 
@@ -365,8 +674,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 content_html = '<div class="empty">Keine sichtbaren Drucke vorhanden.</div>'
         else:
-            tr_html = [self.render_row(r, current_url) for r in rows]
-            content_html = f"<table>{table_header}<tbody>{''.join(tr_html) if tr_html else '<tr><td colspan=\"11\">Keine sichtbaren Drucke vorhanden.</td></tr>'}</tbody></table>"
+            groups_t = group_rows_by_time(rows)
+            if groups_t:
+                content_html = render_time_groups(groups_t, lambda x: self.render_row(x, current_url), table_header)
+            else:
+                content_html = '<div class="empty">Keine sichtbaren Drucke vorhanden.</div>'
 
         proj_options = [f'<option value="ALL"{" selected" if selected_project == "ALL" else ""}>Alle Projekte</option>']
         for p in distinct_projects:
@@ -422,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
   .fail {{ background: #7f1d1d; color: #fecaca; }}
   .del-btn {{ background: transparent; border: 1px solid #4b5563; color: #fca5a5; border-radius: 6px; padding: 4px 8px; cursor: pointer; font-size: 0.85rem; }}
   .empty {{ background: #1f2937; padding: 20px; border-radius: 10px; border: 1px solid #374151; }}
-</style></head><body><div class="wrap">
+{EXTRA_CSS}</style></head><body><div class="wrap">
   <datalist id="project-list">{datalist_html}</datalist>
   <div class="top">
     <h1>Druckkosten-Historie</h1>
@@ -445,11 +757,19 @@ class Handler(BaseHTTPRequestHandler):
     <div class="card"><small>Filamentkosten{scope_tag}</small><strong>{sum_fil:.2f} €</strong></div>
     <div class="card"><small>Stromkosten ({kwh_price:.2f} €/kWh · {printer_watts:.0f} W)</small><strong>{sum_pwr:.2f} €</strong></div>
     <div class="card"><small>Gesamtkosten{scope_tag}</small><strong>{sum_tot:.2f} €</strong></div>
+    <div class="card"><small>Letzte 30 Tage</small><strong>{c30:.2f} €</strong><div class="muted">{n30} Drucke · {g30:.0f} g</div></div>
   </div>
   <div class="toolbar">
     <div class="tabs">
       <a class="tab {'active' if view_mode != 'projects' else ''}" href="{flat_url}">Alle Drucke</a>
       <a class="tab {'active' if view_mode == 'projects' else ''}" href="{proj_url}">Nach Projekten gruppiert</a>
+    </div>
+    <div class="searchbox">
+      <input type="search" id="q" placeholder="Suche: Modell, Projekt, Spule …" autocomplete="off">
+      <button type="button" class="mini" id="expand">Alles auf</button>
+      <button type="button" class="mini" id="collapse">Alles zu</button>
+      <button type="button" class="mini" id="selmode">Auswählen</button>
+      <a class="mini" href="/hidden" style="text-decoration:none;">Ausgeblendete ({sum(1 for r in all_rows if r['hidden'])})</a>
     </div>
     <form class="filter-form" method="get" action="/">
       <input type="hidden" name="view" value="{html.escape(view_mode, quote=True)}">
@@ -458,7 +778,15 @@ class Handler(BaseHTTPRequestHandler):
     </form>
   </div>
   {content_html}
-</div></body></html>"""
+  <div id="selbar" class="selbar" hidden>
+    <form id="selform" method="post" action="/delete_many">
+      <input type="hidden" name="redirect" value="{html.escape(current_url, quote=True)}">
+      <span id="selinfo"></span>
+      <button type="submit" class="reset-btn">Auswahl löschen</button>
+      <button type="button" class="mini" id="selclear">Abbrechen</button>
+    </form>
+  </div>
+</div><script>{EXTRA_JS}</script></body></html>"""
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
