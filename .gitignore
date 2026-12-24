@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# print-orders: private data must never end up in this public repository.
+# .env (see above) holds local addresses and later the link to the order CSV.
+data/
+*.jsonl
+*.csv
+orders*.json
+projects.json
+hidden_jobs.json
+cost_settings.json

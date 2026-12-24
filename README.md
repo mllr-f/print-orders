@@ -1,15 +1,146 @@
-# Print cost history
+# print-orders
 
-Small standalone web UI (Python standard library only) that reads the job log
-written by this fork (`data/jobs.jsonl`) and shows print history with filament
-cost (from Spoolman spool prices), electricity cost, projects and CSV export.
+Web UI for a home 3D printer. It shows the print history with filament and
+electricity cost. A second tab for print requests from friends, collected with a
+Google Form, is in development.
 
-Started as the `cost-history` service in `compose.yaml`, available on port 8085.
+It uses the Python standard library only and has two data sources:
 
-Settings (environment variables): `JOBS_PATH`, `SPOOLMAN_URL`, `KWH_PRICE`,
-`PRINTER_WATTS`, `PORT`, `SETTINGS_PATH`, `PROJECTS_PATH`, `HIDDEN_PATH`.
+- **Job log:** `jobs.jsonl`, written by
+  [this OpenSpoolMan fork](https://github.com/mllr-f/openspoolman) after every
+  print. The original OpenSpoolMan does not write this file.
+- **Spool prices:** the API of [Spoolman](https://github.com/Donkie/Spoolman).
 
-There is no authentication and the UI can delete history entries. Run it only
-inside your local network.
+> **There is no login, and the UI can delete history entries.** Run it only in
+> your local network. It needs outgoing connections only, so do not forward a
+> port to it.
 
-The code was written with AI assistance (Gemini).
+## Installation
+
+You need Docker with the compose plugin, a running Spoolman, and the IP address,
+serial number and access code of your Bambu Lab printer.
+
+### 1. OpenSpoolMan fork
+
+```bash
+git clone https://github.com/mllr-f/openspoolman.git
+cd openspoolman
+cp config.env.template config.env
+nano config.env
+mkdir -p data logs
+docker compose up -d --build
+cd ..
+```
+
+Set the printer values and `SPOOLMAN_BASE_URL` in `config.env`. The job log also
+needs `AUTO_SPEND=True` and `TRACK_LAYER_USAGE=True`. OpenSpoolMan then runs on
+`http://<host>:8000`.
+
+### 2. print-orders
+
+Clone it next to the `openspoolman` folder:
+
+```bash
+git clone https://github.com/mllr-f/print-orders.git
+cd print-orders
+cp .env.example .env
+nano .env
+mkdir -p data
+docker compose up -d
+```
+
+The UI runs on `http://<host>:8085`. The defaults in `.env` fit if Spoolman runs
+on the same machine on port 7912 and both folders are next to each other. The
+history stays empty until the first tracked print has finished.
+
+If your user ID is not 1000 (check with `id -u`), set `PUID` and `PGID` in `.env`.
+That user needs write access to both data folders.
+
+### Update
+
+```bash
+git pull
+docker compose up -d --force-recreate
+```
+
+## Moving from the `cost-history` service
+
+Earlier versions of the fork contained this UI as the service `cost-history`. Do
+these steps before you update the fork. Start in the `openspoolman` folder:
+
+```bash
+# Back up, then stop the old UI. OpenSpoolMan keeps running.
+cp -a data ../openspoolman-data.backup-$(date +%F)
+docker compose stop cost-history
+docker compose rm -f cost-history
+
+# Install print-orders
+cd ..
+git clone https://github.com/mllr-f/print-orders.git
+cd print-orders
+cp .env.example .env
+nano .env
+mkdir -p data
+
+# Take over settings, projects and hidden entries.
+# "No such file" only means that you have not used that feature.
+cp ../openspoolman/data/cost_settings.json data/
+cp ../openspoolman/data/projects.json data/
+cp ../openspoolman/data/hidden_jobs.json data/
+docker compose up -d
+```
+
+If `openspoolman/.env` contains `SPOOLMAN_URL`, `KWH_PRICE` or `PRINTER_WATTS`,
+copy those values to the new `.env`.
+
+Once the history looks right on port 8085, run `git pull` in the `openspoolman`
+folder. To go back before that, run `docker compose down` in `print-orders` and
+`docker compose up -d cost-history` in `openspoolman`.
+
+## Order form
+
+`google/create_order_form.gs` creates the Google Form and a separate spreadsheet
+with only the columns print-orders needs. The import into print-orders is not
+finished yet, so this step is optional for now.
+
+1. Open <https://script.google.com> with a private Google account and create a
+   new project. Work or university accounts may limit forms to their own members.
+2. Replace the content of the editor with `google/create_order_form.gs` and save.
+3. Select `createOrderForm`, click **Run** and grant access. Google warns about
+   an unverified app because it is your own script.
+4. The execution log shows three links: the form for your friends, the form
+   editor and the export spreadsheet.
+5. Send a test request through the form in a private browser window. It must work
+   without a login, and a new row must appear in the export spreadsheet.
+6. In the export spreadsheet, choose **File > Share > Publish to web**, select the
+   sheet `orders` and the format **Comma-separated values (.csv)**, and publish.
+
+Anyone who has the CSV link can read the requests. Keep it out of git, issues and
+screenshots. To leave a field out of the CSV, set `exported: false` for it in the
+script before you run it.
+
+## Data and privacy
+
+| Location | Content |
+| --- | --- |
+| `.env` | Local addresses and settings |
+| `data/` | Electricity settings, project names, hidden entries |
+| `openspoolman/data/jobs.jsonl` | Print log, written by the fork |
+
+`.env` and `data/` are ignored by git. Include them in your backup.
+
+## Job log format
+
+One JSON object per line:
+
+```json
+{"start": "2026-01-31 18:00:00", "done_at": "2026-01-31 20:00:00", "name": "Benchy", "end": "FINISH", "used": [{"spool": 1, "g": 12.5}]}
+```
+
+`spool` is the Spoolman spool ID and `g` the used filament in grams. Times are
+local time. The fork writes this file and print-orders reads it, so a change to
+the format affects both repositories.
+
+## Credits
+
+Parts of the code were written with AI assistance (Gemini, Claude). License: MIT.

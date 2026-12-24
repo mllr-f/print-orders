@@ -1,0 +1,24 @@
+services:
+  print-orders:
+    image: python:3.12-slim
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      - ./app:/srv/app:ro
+      # Own state: settings, project assignments, hidden jobs
+      - ./data:/app/data
+      # Data folder of the OpenSpoolMan fork, which writes jobs.jsonl.
+      # Writable because "Historie zurücksetzen" empties the job log.
+      - ${OPENSPOOLMAN_DATA_DIR:-../openspoolman/data}:/openspoolman-data
+    environment:
+      - TZ=${TZ:-Europe/Berlin}
+      - PYTHONDONTWRITEBYTECODE=1
+      - JOBS_PATH=/openspoolman-data/jobs.jsonl
+      - SPOOLMAN_URL=${SPOOLMAN_URL:-http://host.docker.internal:7912/api/v1}
+      - KWH_PRICE=${KWH_PRICE:-0.30}
+      - PRINTER_WATTS=${PRINTER_WATTS:-120}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${HOST_PORT:-8085}:8085"
+    command: ["python", "/srv/app/history_server.py"]
