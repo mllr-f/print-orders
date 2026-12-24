@@ -2,17 +2,23 @@ import csv
 import html
 import io
 import json
+import logging
 import os
 import re
 import urllib.parse
 import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import orders
 
 JOBS_PATH = os.environ.get("JOBS_PATH", "/app/data/jobs.jsonl")
 SETTINGS_PATH = os.environ.get("SETTINGS_PATH", "/app/data/cost_settings.json")
 PROJECTS_PATH = os.environ.get("PROJECTS_PATH", "/app/data/projects.json")
 HIDDEN_PATH = os.environ.get("HIDDEN_PATH", "/app/data/hidden_jobs.json")
+ORDERS_PATH = os.environ.get("ORDERS_PATH", "/app/data/orders.json")
+ORDERS_CSV_URL = os.environ.get("ORDERS_CSV_URL", "").strip()
 SPOOLMAN_URL = os.environ.get("SPOOLMAN_URL", "http://spoolman:8000/api/v1").rstrip("/")
 DEFAULT_KWH_PRICE = float(os.environ.get("KWH_PRICE", "0.30"))
 DEFAULT_PRINTER_WATTS = float(os.environ.get("PRINTER_WATTS", "120"))
@@ -794,4 +800,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    orders.start_import_thread(orders.OrderStore(Path(ORDERS_PATH)), ORDERS_CSV_URL)
     HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

@@ -5,7 +5,7 @@ services:
     user: "${PUID:-1000}:${PGID:-1000}"
     volumes:
       - ./app:/srv/app:ro
-      # Own state: settings, project assignments, hidden jobs
+      # Own state: settings, project assignments, hidden jobs, orders
       - ./data:/app/data
       # Data folder of the OpenSpoolMan fork, which writes jobs.jsonl.
       # Writable because "Historie zurücksetzen" empties the job log.
@@ -17,6 +17,7 @@ services:
       - SPOOLMAN_URL=${SPOOLMAN_URL:-http://host.docker.internal:7912/api/v1}
       - KWH_PRICE=${KWH_PRICE:-0.30}
       - PRINTER_WATTS=${PRINTER_WATTS:-120}
+      - ORDERS_CSV_URL=${ORDERS_CSV_URL:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

@@ -1,8 +1,8 @@
 # print-orders
 
 Web UI for a home 3D printer. It shows the print history with filament and
-electricity cost. A second tab for print requests from friends, collected with a
-Google Form, is in development.
+electricity cost. It also imports print requests from friends, collected with a
+Google Form. The tab that shows them is in development.
 
 It uses the Python standard library only and has two data sources:
 
@@ -100,8 +100,7 @@ folder. To go back before that, run `docker compose down` in `print-orders` and
 ## Order form
 
 `google/create_order_form.gs` creates the Google Form and a separate spreadsheet
-with only the columns print-orders needs. The import into print-orders is not
-finished yet, so this step is optional for now.
+with only the columns print-orders needs. This step is optional.
 
 1. Open <https://script.google.com> with a private Google account and create a
    new project. Work or university accounts may limit forms to their own members.
@@ -115,6 +114,20 @@ finished yet, so this step is optional for now.
 6. In the export spreadsheet, choose **File > Share > Publish to web**, select the
    sheet `orders` and the format **Comma-separated values (.csv)**, and publish.
 
+7. Set the link as `ORDERS_CSV_URL` in `.env` and run `docker compose up -d`.
+   `docker compose logs print-orders` then shows the number of imported orders.
+
+New requests are imported every 5 minutes into `data/orders.json`. Google caches
+the CSV too, so a request can take about 10 minutes to arrive. The import only
+adds orders. Editing or deleting an answer in Google does not change an order
+that has already been imported.
+
+Every order gets a unique name: the one from the form, otherwise one derived from
+the model link, otherwise `Auftrag <first name>`.
+
+**Updating the form:** replace the code in the same Apps Script project with the
+new version of the file and run `updateForm`. The links stay the same.
+
 Anyone who has the CSV link can read the requests. Keep it out of git, issues and
 screenshots. To leave a field out of the CSV, set `exported: false` for it in the
 script before you run it.
@@ -123,8 +136,8 @@ script before you run it.
 
 | Location | Content |
 | --- | --- |
-| `.env` | Local addresses and settings |
-| `data/` | Electricity settings, project names, hidden entries |
+| `.env` | Local addresses, settings and the private CSV link |
+| `data/` | Electricity settings, project names, hidden entries, orders |
 | `openspoolman/data/jobs.jsonl` | Print log, written by the fork |
 
 `.env` and `data/` are ignored by git. Include them in your backup.
@@ -140,6 +153,12 @@ One JSON object per line:
 `spool` is the Spoolman spool ID and `g` the used filament in grams. Times are
 local time. The fork writes this file and print-orders reads it, so a change to
 the format affects both repositories.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
 
 ## Credits
 

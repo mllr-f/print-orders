@@ -1,0 +1,389 @@
+"""Import print requests from a published Google Sheets CSV into a local file.
+
+The CSV is read only. Status, price and linked prints exist only in the local
+file, so an order that has been imported is never changed by a later import.
+"""
+
+import csv
+import io
+import json
+import logging
+import os
+import re
+import threading
+import unicodedata
+import urllib.request
+from collections.abc import Iterable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+LOGGER = logging.getLogger(__name__)
+
+Order = dict[str, Any]
+
+STATUS_OPEN = "open"
+
+REQUIRED_COLUMNS = ("order_id", "submitted_at", "first_name", "model_link", "quantity")
+
+POLL_INTERVAL = 300  # s, Google caches the published CSV for the same time
+REQUEST_TIMEOUT = 15  # s
+MAX_CSV_SIZE = 2 * 1024 * 1024  # bytes
+MAX_TEXT_LENGTH = 2000  # characters per answer
+MAX_NAME_LENGTH = 40  # characters, keeps names short enough to type as a print name
+MAX_QUANTITY = 99  # pieces, same limit as in the form
+
+_MODEL_FILE_SUFFIX = re.compile(r"\.(?:gcode\.3mf|3mf|gcode|stl|step|stp|obj|zip)$", re.IGNORECASE)
+_PLATE_SUFFIX = re.compile(r"[ _-]+plate[ _-]?\d+$", re.IGNORECASE)
+_FORBIDDEN_NAME_CHARACTERS = re.compile(r'[<>:"/\\|?*\[\]\x00-\x1f\x7f]')
+_SLUG_AFTER_ID = re.compile(r"^\d+-(.+)$")
+_LOWERCASE_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
+
+
+class OrderStore:
+    """Thread-safe access to the local order file.
+
+    Parameters
+    ----------
+    path : Path
+        JSON file that holds the list of orders. It is created on the first
+        write. Its folder must exist.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+
+    def load(self) -> list[Order]:
+        """Return all orders, oldest import first.
+
+        Returns
+        -------
+        list of dict
+            Empty if the file does not exist yet.
+
+        Raises
+        ------
+        ValueError
+            If the file exists but does not contain a list of orders. The file
+            is left untouched so that it can be repaired.
+        """
+        with self._lock:
+            return self._read()
+
+    def add_new(self, requests: Iterable[Order]) -> int:
+        """Append the requests whose ID is not stored yet.
+
+        Every new order gets a unique name and the initial local state. Orders
+        that are already stored are not changed.
+
+        Parameters
+        ----------
+        requests : iterable of dict
+            Requests as returned by `parse_orders_csv`.
+
+        Returns
+        -------
+        int
+            Number of added orders. The file is written only if it is not zero.
+
+        Raises
+        ------
+        ValueError
+            If the existing file is damaged.
+        OSError
+            If the file cannot be read or written.
+        """
+        with self._lock:
+            orders = self._read()
+            known_ids = {order["id"] for order in orders}
+            used_keys = {name_match_key(order["name"]) for order in orders}
+            added = 0
+            for request in requests:
+                if request["id"] in known_ids:
+                    continue
+                order = _new_order(request, used_keys)
+                orders.append(order)
+                known_ids.add(order["id"])
+                used_keys.add(name_match_key(order["name"]))
+                added += 1
+            if added:
+                self._write(orders)
+            return added
+
+    def _read(self) -> list[Order]:
+        """Read the order file without locking."""
+        if not self._path.exists():
+            return []
+        try:
+            orders = json.loads(self._path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(f"{self._path.name} is not valid JSON: {error}") from error
+        if not isinstance(orders, list) or not all(isinstance(o, dict) and "id" in o and "name" in o for o in orders):
+            raise ValueError(f"{self._path.name} does not contain a list of orders")
+        return orders
+
+    def _write(self, orders: list[Order]) -> None:
+        """Replace the order file in one step, so a crash cannot truncate it."""
+        temporary_path = self._path.with_suffix(".tmp")
+        with temporary_path.open("w", encoding="utf-8") as file:
+            json.dump(orders, file, indent=2, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, self._path)
+
+
+def parse_orders_csv(text: str) -> list[Order]:
+    """Convert the published CSV into requests.
+
+    Columns are found by name, so their order does not matter and additional
+    columns are ignored. Rows with an invalid ID, time or quantity are skipped
+    with a warning.
+
+    Parameters
+    ----------
+    text : str
+        CSV with a header row.
+
+    Returns
+    -------
+    list of dict
+        Requests with the keys ``id``, ``submitted_at`` (ISO 8601, UTC),
+        ``requested_name``, ``first_name``, ``model_link``, ``color_material``,
+        ``quantity`` (pieces) and ``note``.
+
+    Raises
+    ------
+    ValueError
+        If a required column is missing, for example because Google returned an
+        error page instead of the CSV.
+    """
+    reader = csv.DictReader(io.StringIO(text))
+    missing_columns = [column for column in REQUIRED_COLUMNS if column not in (reader.fieldnames or [])]
+    if missing_columns:
+        raise ValueError(f"order CSV has no column {', '.join(missing_columns)}")
+
+    requests = []
+    for row in reader:
+        try:
+            requests.append(_parse_row(row))
+        except ValueError as error:
+            LOGGER.warning("Skipped row %d of the order CSV: %s", reader.line_num, error)
+    return requests
+
+
+def name_match_key(name: str) -> str:
+    """Reduce a name to the part that identifies an order or a print.
+
+    Ignores upper and lower case, punctuation, file suffixes such as ``.3mf``
+    and a trailing plate number. ``Size: M``, ``size_ m.3mf`` and
+    ``Size M_plate_2`` therefore have the same key.
+
+    Parameters
+    ----------
+    name : str
+        Name of an order or of a print job.
+
+    Returns
+    -------
+    str
+        Lower case words separated by one space. Empty if the name has neither
+        letters nor digits.
+    """
+    normalized = unicodedata.normalize("NFKC", name).strip()
+    normalized = _MODEL_FILE_SUFFIX.sub("", normalized)
+    normalized = _PLATE_SUFFIX.sub("", normalized)
+    return " ".join(re.findall(r"[^\W_]+", normalized.casefold()))
+
+
+def name_from_link(link: str) -> str:
+    """Derive a readable name from a model link without opening it.
+
+    Parameters
+    ----------
+    link : str
+        For example ``https://www.printables.com/model/3161-3d-benchy``.
+
+    Returns
+    -------
+    str
+        For example ``3d Benchy``. Empty if the link contains no readable part,
+        as with Google Drive or Thingiverse.
+    """
+    try:
+        path = urlsplit(link).path
+    except ValueError:
+        return ""
+    segments = [unquote(segment) for segment in path.split("/") if segment]
+    for segment in reversed(segments):
+        if _MODEL_FILE_SUFFIX.search(segment):
+            return _title_from_slug(_MODEL_FILE_SUFFIX.sub("", segment))
+        slug_after_id = _SLUG_AFTER_ID.match(segment)
+        if slug_after_id:
+            return _title_from_slug(slug_after_id.group(1))
+    if segments and _LOWERCASE_SLUG.match(segments[-1]):
+        return _title_from_slug(segments[-1])
+    return ""
+
+
+def fetch_csv(url: str) -> str:
+    """Download the published CSV.
+
+    Parameters
+    ----------
+    url : str
+        HTTPS link from "Publish to web" in Google Sheets.
+
+    Returns
+    -------
+    str
+        Decoded CSV text.
+
+    Raises
+    ------
+    ValueError
+        If the link is not HTTPS, the answer is larger than `MAX_CSV_SIZE` or it
+        is not UTF-8. The message never contains the link, because it is private.
+    OSError
+        If the server cannot be reached or answers with an error.
+    """
+    if not url.lower().startswith("https://"):
+        raise ValueError("ORDERS_CSV_URL must start with https://")
+    with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT) as response:
+        content = response.read(MAX_CSV_SIZE + 1)
+    if len(content) > MAX_CSV_SIZE:
+        raise ValueError(f"order CSV is larger than {MAX_CSV_SIZE} bytes")
+    return content.decode("utf-8-sig")
+
+
+def import_once(store: OrderStore, url: str) -> None:
+    """Fetch the CSV and store new orders. Log any failure instead of raising.
+
+    Parameters
+    ----------
+    store : OrderStore
+        Receives the new orders. Unchanged if anything fails.
+    url : str
+        Link to the published CSV.
+    """
+    try:
+        added = store.add_new(parse_orders_csv(fetch_csv(url)))
+    except (OSError, ValueError, csv.Error) as error:
+        LOGGER.warning("Order import failed, next try in %d s: %s", POLL_INTERVAL, error)
+    except Exception:
+        # Last line of defence: an unknown error must not end the import thread.
+        LOGGER.exception("Unexpected error in the order import")
+    else:
+        if added:
+            LOGGER.info("Imported %d new order(s)", added)
+
+
+def start_import_thread(store: OrderStore, url: str) -> threading.Thread | None:
+    """Import orders in the background, now and then every `POLL_INTERVAL`.
+
+    Parameters
+    ----------
+    store : OrderStore
+        Receives the new orders.
+    url : str
+        Link to the published CSV. An empty string turns the import off.
+
+    Returns
+    -------
+    threading.Thread or None
+        The running daemon thread, or None if the import is off.
+    """
+    if not url:
+        LOGGER.info("Order import is off because ORDERS_CSV_URL is not set")
+        return None
+
+    def poll() -> None:
+        """Import in a loop until the process ends."""
+        pause = threading.Event()
+        while True:
+            import_once(store, url)
+            pause.wait(POLL_INTERVAL)
+
+    thread = threading.Thread(target=poll, name="order-import", daemon=True)
+    thread.start()
+    LOGGER.info("Order import is on, interval %d s", POLL_INTERVAL)
+    return thread
+
+
+def _parse_row(row: dict[str, str | None]) -> Order:
+    """Validate one CSV row and convert it into a request."""
+
+    def text(column: str) -> str:
+        """Return a trimmed and length-limited answer."""
+        return (row.get(column) or "").strip()[:MAX_TEXT_LENGTH]
+
+    order_id = text("order_id")
+    if not order_id:
+        raise ValueError("order_id is empty")
+    try:
+        submitted_at = datetime.fromisoformat(text("submitted_at"))
+    except ValueError as error:
+        raise ValueError(f"{order_id} has an invalid submitted_at") from error
+    if submitted_at.tzinfo is None:
+        raise ValueError(f"{order_id} has a submitted_at without time zone")
+    quantity = text("quantity")
+    if not re.fullmatch(r"[0-9]{1,2}", quantity) or not 1 <= int(quantity) <= MAX_QUANTITY:
+        raise ValueError(f"{order_id} has an invalid quantity")
+    return {
+        "id": order_id,
+        "submitted_at": submitted_at.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        "requested_name": text("order_name"),
+        "first_name": text("first_name"),
+        "model_link": text("model_link"),
+        "color_material": text("color_material"),
+        "quantity": int(quantity),
+        "note": text("note"),
+    }
+
+
+def _new_order(request: Order, used_keys: set[str]) -> Order:
+    """Combine a request with a unique name and the initial local state."""
+    candidates = (request["requested_name"], name_from_link(request["model_link"]), f"Auftrag {request['first_name']}")
+    # A name without letters and digits could never be matched with a print.
+    name = next((c for c in map(_clean_name, candidates) if name_match_key(c)), "Auftrag")
+    details = {key: value for key, value in request.items() if key != "requested_name"}
+    return {
+        **details,
+        "name": _unique_name(name, used_keys),
+        "status": STATUS_OPEN,
+        "price_eur": None,
+        "paid": False,
+        "hidden": False,
+        "prints": [],
+    }
+
+
+def _clean_name(raw_name: str) -> str:
+    """Remove characters that print names cannot contain and limit the length."""
+    name = " ".join(_FORBIDDEN_NAME_CHARACTERS.sub(" ", raw_name).split())
+    return _shorten(name, MAX_NAME_LENGTH)
+
+
+def _shorten(name: str, max_length: int) -> str:
+    """Cut a name at a word boundary if possible."""
+    if len(name) <= max_length:
+        return name
+    cut = name[: max_length + 1].rsplit(" ", 1)[0]
+    return cut[:max_length].rstrip()
+
+
+def _unique_name(name: str, used_keys: set[str]) -> str:
+    """Append a number if another order already has a matching name."""
+    candidate = name
+    number = 2
+    while name_match_key(candidate) in used_keys:
+        suffix = f" {number}"
+        candidate = _shorten(name, MAX_NAME_LENGTH - len(suffix)) + suffix
+        number += 1
+    return candidate
+
+
+def _title_from_slug(slug: str) -> str:
+    """Turn ``cute-dragon`` into ``Cute Dragon``."""
+    return " ".join(word[:1].upper() + word[1:] for word in re.split(r"[\s_-]+", slug) if word)
