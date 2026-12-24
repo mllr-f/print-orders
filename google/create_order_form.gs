@@ -1,0 +1,176 @@
+/**
+ * Creates a Google Form for print requests and a separate spreadsheet that
+ * holds only the columns print-orders needs. Publish that spreadsheet as CSV.
+ *
+ * Usage: paste into a new project on https://script.google.com and run
+ * createOrderForm() once. See README.md, section "Order form".
+ *
+ * This file contains no IDs or links. They are stored in the script properties
+ * of your own Apps Script project.
+ */
+
+const FORM_TITLE = '3D-Druck anfragen';
+const FORM_DESCRIPTION =
+  'Schick mir hier, was ich für dich drucken soll.\n\n' +
+  'Bitte keine privaten Daten wie Adresse oder Telefonnummer eintragen. ' +
+  'Die Angaben sind über einen Link abrufbar, den nur ich kenne.';
+const CONFIRMATION_MESSAGE = 'Danke, deine Anfrage ist angekommen!';
+const EXPORT_TITLE = 'Druckaufträge Export (CSV)';
+const EXPORT_SHEET_NAME = 'orders';
+
+/** Set `exported` to false to keep a field out of the published CSV. */
+const FIELDS = [
+  { key: 'first_name', title: 'Vorname', required: true, exported: true },
+  {
+    key: 'model_link',
+    title: 'Link zum Modell',
+    help: 'Zum Beispiel MakerWorld oder Printables. Eigene Dateien bitte als Freigabe-Link (Drive, Dropbox).',
+    required: true,
+    exported: true,
+    validation: 'url',
+  },
+  { key: 'color_material', title: 'Farbe / Material', help: 'Zum Beispiel: schwarz, PLA', required: false, exported: true },
+  { key: 'quantity', title: 'Anzahl', help: '1 bis 99', required: true, exported: true, validation: 'quantity' },
+  {
+    key: 'note',
+    title: 'Anmerkung',
+    help: 'Zum Beispiel Größe, Wunschtermin oder welche Teile des Modells.',
+    required: false,
+    exported: true,
+    multiline: true,
+  },
+];
+
+const PROPERTY_FORM_ID = 'FORM_ID';
+const PROPERTY_EXPORT_ID = 'EXPORT_SPREADSHEET_ID';
+const PROPERTY_ITEM_IDS = 'ITEM_IDS';
+const LOCK_TIMEOUT_MS = 30000;
+
+/**
+ * Creates the form, the export spreadsheet and the submit trigger.
+ * Run this once by hand. It refuses to run twice to avoid duplicate forms.
+ */
+function createOrderForm() {
+  const properties = PropertiesService.getScriptProperties();
+  if (properties.getProperty(PROPERTY_FORM_ID)) {
+    throw new Error('The form already exists. Run showLinks() to see its links.');
+  }
+
+  const form = FormApp.create(FORM_TITLE);
+  form
+    .setDescription(FORM_DESCRIPTION)
+    .setConfirmationMessage(CONFIRMATION_MESSAGE)
+    .setCollectEmail(false)
+    .setAllowResponseEdits(false)
+    .setLimitOneResponsePerUser(false);
+
+  const itemIds = {};
+  FIELDS.forEach((field) => {
+    itemIds[field.key] = addField_(form, field).getId();
+  });
+  form.setPublished(true);
+
+  const spreadsheet = SpreadsheetApp.create(EXPORT_TITLE);
+  spreadsheet.getSheets()[0].setName(EXPORT_SHEET_NAME);
+
+  properties.setProperties({
+    [PROPERTY_FORM_ID]: form.getId(),
+    [PROPERTY_EXPORT_ID]: spreadsheet.getId(),
+    [PROPERTY_ITEM_IDS]: JSON.stringify(itemIds),
+  });
+
+  ScriptApp.newTrigger('updateExport').forForm(form).onFormSubmit().create();
+  updateExport();
+  showLinks();
+}
+
+/** Logs the links to the form and to the export spreadsheet. */
+function showLinks() {
+  const properties = PropertiesService.getScriptProperties();
+  const form = FormApp.openById(properties.getProperty(PROPERTY_FORM_ID));
+  const spreadsheet = SpreadsheetApp.openById(properties.getProperty(PROPERTY_EXPORT_ID));
+  console.log('Link for your friends: ' + form.getPublishedUrl());
+  console.log('Edit the form:         ' + form.getEditUrl());
+  console.log('Publish this as CSV:   ' + spreadsheet.getUrl());
+}
+
+/**
+ * Rewrites the export sheet from all form responses.
+ * Runs on every submission. A full rewrite also repairs rows that an earlier
+ * failed run has missed. It can be started by hand at any time.
+ */
+function updateExport() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_TIMEOUT_MS);
+  try {
+    const properties = PropertiesService.getScriptProperties();
+    const form = FormApp.openById(properties.getProperty(PROPERTY_FORM_ID));
+    const itemIds = JSON.parse(properties.getProperty(PROPERTY_ITEM_IDS));
+    const exportedFields = FIELDS.filter((field) => field.exported);
+
+    const header = ['order_id', 'submitted_at'].concat(exportedFields.map((field) => field.key));
+    const rows = form.getResponses().map((response) => buildRow_(response, exportedFields, itemIds));
+    const table = [header].concat(rows);
+
+    const spreadsheet = SpreadsheetApp.openById(properties.getProperty(PROPERTY_EXPORT_ID));
+    const sheet = spreadsheet.getSheetByName(EXPORT_SHEET_NAME);
+    const previousRowCount = sheet.getLastRow();
+    // Plain text keeps Sheets from reformatting dates and numbers.
+    sheet.getRange(1, 1, table.length, header.length).setNumberFormat('@').setValues(table);
+    if (previousRowCount > table.length) {
+      sheet.getRange(table.length + 1, 1, previousRowCount - table.length, header.length).clearContent();
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Adds one question to the form and returns the created item. */
+function addField_(form, field) {
+  const item = field.multiline ? form.addParagraphTextItem() : form.addTextItem();
+  item.setTitle(field.title).setRequired(field.required);
+  if (field.help) {
+    item.setHelpText(field.help);
+  }
+  if (field.validation === 'url') {
+    item.setValidation(
+      FormApp.createTextValidation().setHelpText('Bitte einen vollständigen Link eingeben (https://...).').requireTextIsUrl().build()
+    );
+  } else if (field.validation === 'quantity') {
+    item.setValidation(
+      FormApp.createTextValidation().setHelpText('Bitte eine Zahl von 1 bis 99 eingeben.').requireTextMatchesPattern('^[1-9][0-9]?$').build()
+    );
+  }
+  return item;
+}
+
+/** Converts one form response into a row of the export sheet. */
+function buildRow_(response, exportedFields, itemIds) {
+  const answersByItemId = {};
+  response.getItemResponses().forEach((itemResponse) => {
+    answersByItemId[itemResponse.getItem().getId()] = itemResponse.getResponse();
+  });
+  const answers = exportedFields.map((field) => toSafeCell_(answersByItemId[itemIds[field.key]]));
+  return [toOrderId_(response.getId()), response.getTimestamp().toISOString()].concat(answers);
+}
+
+/**
+ * Derives a stable public ID from the response ID.
+ * The response ID itself is part of the link to edit a response, so it must not
+ * appear in the published CSV.
+ */
+function toOrderId_(responseId) {
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, responseId);
+  const hex = digest.map((byte) => ((byte + 256) % 256).toString(16).padStart(2, '0')).join('');
+  return 'order-' + hex.slice(0, 16);
+}
+
+/**
+ * Prevents answers from being run as spreadsheet formulas.
+ * Sheets treats values that begin with "=" as formulas. A leading space turns
+ * them into text, and the importer strips it again.
+ */
+function toSafeCell_(answer) {
+  const text = String(answer === undefined || answer === null ? '' : answer).trim();
+  return /^[=+\-@]/.test(text) ? ' ' + text : text;
+}
