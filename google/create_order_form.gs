@@ -3,7 +3,8 @@
  * holds only the columns print-orders needs. Publish that spreadsheet as CSV.
  *
  * Usage: paste into a new project on https://script.google.com and run
- * createOrderForm() once. See README.md, section "Order form".
+ * createOrderForm() once. After an update of this file, replace the code in the
+ * same project and run updateForm(). See README.md, section "Order form".
  *
  * This file contains no IDs or links. They are stored in the script properties
  * of your own Apps Script project.
@@ -21,6 +22,14 @@ const EXPORT_SHEET_NAME = 'orders';
 /** Set `exported` to false to keep a field out of the published CSV. */
 const FIELDS = [
   { key: 'first_name', title: 'Vorname', required: true, exported: true },
+  {
+    key: 'order_name',
+    title: 'Name für den Auftrag',
+    help: 'Kurz, zum Beispiel: Handyhalter. Ohne Eintrag nehme ich den Namen aus dem Link.',
+    required: false,
+    exported: true,
+    validation: 'name',
+  },
   {
     key: 'model_link',
     title: 'Link zum Modell',
@@ -45,6 +54,7 @@ const PROPERTY_FORM_ID = 'FORM_ID';
 const PROPERTY_EXPORT_ID = 'EXPORT_SPREADSHEET_ID';
 const PROPERTY_ITEM_IDS = 'ITEM_IDS';
 const LOCK_TIMEOUT_MS = 30000;
+const MAX_NAME_LENGTH = 40; // characters, same limit as in app/orders.py
 
 /**
  * Creates the form, the export spreadsheet and the submit trigger.
@@ -53,7 +63,7 @@ const LOCK_TIMEOUT_MS = 30000;
 function createOrderForm() {
   const properties = PropertiesService.getScriptProperties();
   if (properties.getProperty(PROPERTY_FORM_ID)) {
-    throw new Error('The form already exists. Run showLinks() to see its links.');
+    throw new Error('The form already exists. Run updateForm() to add new fields or showLinks() to see its links.');
   }
 
   const form = FormApp.create(FORM_TITLE);
@@ -82,6 +92,32 @@ function createOrderForm() {
   ScriptApp.newTrigger('updateExport').forForm(form).onFormSubmit().create();
   updateExport();
   showLinks();
+}
+
+/**
+ * Adds fields that are in FIELDS but not yet in the existing form.
+ * Links, answers and existing questions stay as they are, so it can be run again.
+ */
+function updateForm() {
+  const properties = PropertiesService.getScriptProperties();
+  const formId = properties.getProperty(PROPERTY_FORM_ID);
+  if (!formId) {
+    throw new Error('No form found in this project. Use the project in which you ran createOrderForm().');
+  }
+  const form = FormApp.openById(formId);
+  const itemIds = JSON.parse(properties.getProperty(PROPERTY_ITEM_IDS));
+  FIELDS.forEach((field, position) => {
+    if (itemIds[field.key]) {
+      return;
+    }
+    const item = addField_(form, field);
+    form.moveItem(item, position);
+    itemIds[field.key] = item.getId();
+    // Saved after each field, so a failed run does not add a field twice.
+    properties.setProperty(PROPERTY_ITEM_IDS, JSON.stringify(itemIds));
+    console.log('Added field: ' + field.title);
+  });
+  updateExport();
 }
 
 /** Logs the links to the form and to the export spreadsheet. */
@@ -135,6 +171,13 @@ function addField_(form, field) {
   if (field.validation === 'url') {
     item.setValidation(
       FormApp.createTextValidation().setHelpText('Bitte einen vollständigen Link eingeben (https://...).').requireTextIsUrl().build()
+    );
+  } else if (field.validation === 'name') {
+    item.setValidation(
+      FormApp.createTextValidation()
+        .setHelpText('Bitte höchstens ' + MAX_NAME_LENGTH + ' Zeichen.')
+        .requireTextLengthLessThanOrEqualTo(MAX_NAME_LENGTH)
+        .build()
     );
   } else if (field.validation === 'quantity') {
     item.setValidation(
