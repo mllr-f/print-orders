@@ -37,7 +37,20 @@ const FIELDS = [
     exported: true,
     validation: 'name',
   },
-  { key: 'has_link', type: 'choice', title: 'Hast du einen Link zum Modell?', required: true, exported: false },
+  {
+    key: 'has_link',
+    type: 'choice',
+    title: 'Hast du einen Link zum Modell?',
+    help:
+      'Du hast erst mal nur eine Idee? Schau zuerst, ob es schon ein passendes Modell gibt. ' +
+      'Auf diesen Seiten findest du sehr viele, die meisten kostenlos:\n' +
+      'https://makerworld.com\n' +
+      'https://www.printables.com\n' +
+      'Tipp: Mit englischen Suchbegriffen findest du mehr. ' +
+      'Nichts Passendes dabei? Dann wähle „Nein“ und beschreibe mir deine Idee.',
+    required: true,
+    exported: false,
+  },
   { key: 'link_page', type: 'page', title: 'Dein Modell', exported: false },
   {
     key: 'model_link',
@@ -222,7 +235,7 @@ function addField_(form, field) {
   }
   if (field.type === 'choice') {
     // connectPages_() sets the choices as soon as all pages exist.
-    return form.addMultipleChoiceItem().setTitle(field.title).setRequired(field.required);
+    return form.addMultipleChoiceItem().setTitle(field.title).setHelpText(field.help).setRequired(field.required);
   }
   const item = field.type === 'paragraph' ? form.addParagraphTextItem() : form.addTextItem();
   item.setTitle(field.title).setRequired(field.required);
