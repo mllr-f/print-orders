@@ -166,6 +166,46 @@ class StoreTest(unittest.TestCase):
                 self.assertNotIn("secret.example", "".join(logs.output))
         self.assertEqual(self.path.read_bytes(), before)
 
+    def _import(self, first: int, count: int) -> int:
+        """Import invented requests with consecutive numbers."""
+        rows = (f"order-{i},2026-12-24T12:00:00Z,Alex,Order {i},l,,1," for i in range(first, first + count))
+        with mock.patch.object(orders, "fetch_csv", return_value=_csv(*rows)):
+            before = len(self.store.load())
+            orders.import_once(self.store, "https://example.org/csv")
+        return len(self.store.load()) - before
+
+    def test_import_limit_per_run(self) -> None:
+        self.assertEqual(self._import(0, 5), 5)
+        self.assertEqual(self.store.import_status, orders.ImportStatus())
+        with self.assertLogs("orders", "WARNING"):
+            self.assertEqual(self._import(0, 50), 20)
+        self.assertEqual(self.store.import_status, orders.ImportStatus(waiting=25))
+        with self.assertLogs("orders", "WARNING"):
+            self.assertEqual(self._import(0, 50), 20)
+        self.assertEqual(self._import(0, 50), 5)
+        self.assertEqual([order["id"] for order in self.store.load()], [f"order-{i}" for i in range(50)])
+        self.assertEqual(self.store.import_status, orders.ImportStatus())
+
+    def test_import_stops_when_list_is_full(self) -> None:
+        with mock.patch.object(orders, "MAX_UNFINISHED_ORDERS", 10):
+            with self.assertLogs("orders", "WARNING"):
+                self.assertEqual(self._import(0, 12), 10)
+            self.assertEqual(self.store.import_status, orders.ImportStatus(waiting=2, list_is_full=True))
+            self.store.update("order-0", {"status": "printed"})
+            self.store.update("order-1", {"hidden": True})
+            self.assertEqual(self._import(0, 12), 2)
+            self.assertEqual(self.store.import_status, orders.ImportStatus())
+            # Orders entered by hand are never refused.
+            self.store.create(orders.parse_order_details({"name": "Own", "first_name": "Kim", "quantity": "1"}))
+            self.assertEqual(self.store.load()[-1]["name"], "Own")
+
+    def test_failed_import_is_reported_and_recovers(self) -> None:
+        with mock.patch.object(orders, "fetch_csv", side_effect=ValueError("too large")), self.assertLogs("orders", "WARNING"):
+            orders.import_once(self.store, "https://example.org/csv")
+        self.assertTrue(self.store.import_status.failed)
+        self._import(0, 1)
+        self.assertEqual(self.store.import_status, orders.ImportStatus())
+
     def test_import_is_off_without_link(self) -> None:
         self.assertIsNone(orders.start_import_thread(self.store, ""))
         with self.assertRaisesRegex(ValueError, "https"):

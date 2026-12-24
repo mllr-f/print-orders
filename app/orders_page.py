@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from urllib.parse import quote, urlsplit
 
-from orders import MAX_PARTS_LENGTH, STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_PRINTED, InvalidOrderInput, Order, OrderStore, parse_order_form, web_link
+from orders import MAX_NEW_ORDERS_PER_IMPORT, MAX_PARTS_LENGTH, MAX_UNFINISHED_ORDERS, POLL_INTERVAL, STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_PRINTED, ImportStatus, InvalidOrderInput, Order, OrderStore, parse_order_form, web_link
 
 LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +55,7 @@ _CSS = """
   .side { margin-left: auto; font-size: 0.88rem; }
   .muted { color: #9ca3af; font-size: 0.85rem; }
   .error { background: #7f1d1d; color: #fecaca; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; }
+  .notice { background: #422006; color: #fde68a; border: 1px solid #a16207; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; }
   .empty { background: #1f2937; border: 1px solid #374151; border-radius: 10px; padding: 20px; }
   details.group { margin-bottom: 18px; }
   details.group > summary { cursor: pointer; font-weight: 700; padding: 6px 0 10px; }
@@ -226,7 +227,38 @@ def render_navigation(active: str, open_orders: int | None) -> str:
     return f'<nav class="tabs">{links}</nav>'
 
 
-def render_orders_page(orders: Sequence[Order], show_hidden: bool, error: str = "") -> str:
+def render_import_notice(status: ImportStatus) -> str:
+    """Explain why requests are missing from the list.
+
+    Parameters
+    ----------
+    status : ImportStatus
+        Result of the latest import.
+
+    Returns
+    -------
+    str
+        HTML of the notice. Empty if the import worked and nothing is waiting.
+    """
+    if status.failed:
+        text = "Der letzte Abruf neuer Anfragen ist fehlgeschlagen. Er wird automatisch wiederholt. Details stehen im Log."
+    elif status.list_is_full:
+        text = (
+            f"{status.waiting} neue Anfragen warten, weil schon {MAX_UNFINISHED_ORDERS} Aufträge nicht erledigt sind. "
+            "Bei Spam: Schalte im Google Formular die Annahme von Antworten aus, lösche dort die Spam-Antworten "
+            "und führe im Apps Script einmal updateExport aus."
+        )
+    elif status.waiting:
+        text = (
+            f"{status.waiting} weitere Anfragen warten. Übernommen werden höchstens {MAX_NEW_ORDERS_PER_IMPORT} "
+            f"alle {POLL_INTERVAL // 60} Minuten, zum Schutz vor Spam."
+        )
+    else:
+        return ""
+    return f'<div class="notice" role="status">{html.escape(text)}</div>'
+
+
+def render_orders_page(orders: Sequence[Order], show_hidden: bool, error: str = "", import_status: ImportStatus = ImportStatus()) -> str:
     """Render the orders tab.
 
     Parameters
@@ -237,6 +269,8 @@ def render_orders_page(orders: Sequence[Order], show_hidden: bool, error: str = 
         Show only the hidden orders, with a button to restore them.
     error : str, optional
         Code from `ERROR_TEXTS`. Unknown codes are ignored.
+    import_status : ImportStatus, optional
+        Result of the latest import. Problems are shown above the list.
 
     Returns
     -------
@@ -252,7 +286,7 @@ def render_orders_page(orders: Sequence[Order], show_hidden: bool, error: str = 
     else:
         content = _render_groups(visible)
         side_link = f'<a class="primary" href="{PATH_NEW}">+ Neuer Auftrag</a><a class="side" href="/orders?hidden=1">Ausgeblendete ({len(hidden)})</a>'
-    body = f'<div class="top"><h1>Aufträge</h1>{render_navigation("orders", open_count)}{side_link}</div>{render_error(error)}{content}'
+    body = f'<div class="top"><h1>Aufträge</h1>{render_navigation("orders", open_count)}{side_link}</div>{render_error(error)}{render_import_notice(import_status)}{content}'
     return render_document("Aufträge", body, _JS)
 
 

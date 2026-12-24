@@ -16,6 +16,7 @@ import time
 import unicodedata
 import urllib.request
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,9 @@ REQUIRED_COLUMNS = ("order_id", "submitted_at", "first_name", "model_link", "qua
 POLL_INTERVAL = 300  # s, Google caches the published CSV for the same time
 REQUEST_TIMEOUT = 15  # s
 MAX_CSV_SIZE = 2 * 1024 * 1024  # bytes
+# Anyone with the link can fill in the form, so spam must not flood the list.
+MAX_NEW_ORDERS_PER_IMPORT = 20
+MAX_UNFINISHED_ORDERS = 200
 REPLACE_ATTEMPTS = 10
 REPLACE_PAUSE = 0.05  # s
 MAX_TEXT_LENGTH = 2000  # characters per answer
@@ -54,6 +58,25 @@ _FORBIDDEN_NAME_CHARACTERS = re.compile(r'[<>:"/\\|?*\[\]\x00-\x1f\x7f]')
 _LINK_WITHOUT_SCHEME = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?", re.IGNORECASE)
 _SLUG_AFTER_ID = re.compile(r"^\d+-(.+)$")
 _LOWERCASE_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
+
+
+@dataclass(frozen=True)
+class ImportStatus:
+    """Result of the latest import, shown in the orders tab.
+
+    Parameters
+    ----------
+    waiting : int
+        Number of requests that were not imported because of the limits.
+    list_is_full : bool
+        True if there are already `MAX_UNFINISHED_ORDERS` unfinished orders.
+    failed : bool
+        True if the CSV could not be fetched, read or stored.
+    """
+
+    waiting: int = 0
+    list_is_full: bool = False
+    failed: bool = False
 
 
 class InvalidOrderInput(ValueError):
@@ -83,6 +106,7 @@ class OrderStore:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._lock = threading.Lock()
+        self.import_status = ImportStatus()
 
     def load(self) -> list[Order]:
         """Return all orders except deleted ones, oldest import first.
@@ -125,21 +149,58 @@ class OrderStore:
             If the file cannot be read or written.
         """
         with self._lock:
+            return self._add(self._read(), requests)
+
+    def import_requests(self, requests: Iterable[Order]) -> int:
+        """Append new requests from the form, but only up to the limits.
+
+        At most `MAX_NEW_ORDERS_PER_IMPORT` orders are added, and none if there
+        are `MAX_UNFINISHED_ORDERS` visible orders that are not printed. The rest
+        waits for a later import. The result is stored in ``import_status``.
+
+        Parameters
+        ----------
+        requests : iterable of dict
+            Requests as returned by `parse_orders_csv`, oldest first.
+
+        Returns
+        -------
+        int
+            Number of added orders.
+
+        Raises
+        ------
+        ValueError, OSError
+            As in `add_new`.
+        """
+        with self._lock:
             orders = self._read()
             known_ids = {order["id"] for order in orders}
-            used_keys = {name_match_key(order["name"]) for order in orders if not order.get("deleted")}
-            added = 0
-            for request in requests:
-                if request["id"] in known_ids:
-                    continue
-                order = _new_order(request, used_keys)
-                orders.append(order)
-                known_ids.add(order["id"])
-                used_keys.add(name_match_key(order["name"]))
-                added += 1
-            if added:
-                self._write(orders)
+            new_requests = list({r["id"]: r for r in requests if r["id"] not in known_ids}.values())
+            unfinished = sum(1 for o in orders if not o.get("deleted") and not o.get("hidden") and o.get("status") != STATUS_PRINTED)
+            capacity = max(0, MAX_UNFINISHED_ORDERS - unfinished)
+            accepted = new_requests[: min(MAX_NEW_ORDERS_PER_IMPORT, capacity)]
+            added = self._add(orders, accepted)
+            waiting = len(new_requests) - len(accepted)
+            self.import_status = ImportStatus(waiting=waiting, list_is_full=waiting > 0 and added >= capacity)
             return added
+
+    def _add(self, orders: list[Order], requests: Iterable[Order]) -> int:
+        """Append unknown requests to the loaded orders and write them, without locking."""
+        known_ids = {order["id"] for order in orders}
+        used_keys = {name_match_key(order["name"]) for order in orders if not order.get("deleted")}
+        added = 0
+        for request in requests:
+            if request["id"] in known_ids:
+                continue
+            order = _new_order(request, used_keys)
+            orders.append(order)
+            known_ids.add(order["id"])
+            used_keys.add(name_match_key(order["name"]))
+            added += 1
+        if added:
+            self._write(orders)
+        return added
 
     def create(self, details: Order) -> str:
         """Add an order that did not come from the form.
@@ -519,15 +580,19 @@ def import_once(store: OrderStore, url: str) -> None:
         Link to the published CSV.
     """
     try:
-        added = store.add_new(parse_orders_csv(fetch_csv(url)))
+        added = store.import_requests(parse_orders_csv(fetch_csv(url)))
     except (OSError, ValueError, csv.Error) as error:
+        store.import_status = ImportStatus(failed=True)
         LOGGER.warning("Order import failed, next try in %d s: %s", POLL_INTERVAL, error)
     except Exception:
         # Last line of defence: an unknown error must not end the import thread.
+        store.import_status = ImportStatus(failed=True)
         LOGGER.exception("Unexpected error in the order import")
     else:
         if added:
             LOGGER.info("Imported %d new order(s)", added)
+        if store.import_status.waiting:
+            LOGGER.warning("%d request(s) are waiting because of the import limits", store.import_status.waiting)
 
 
 def start_import_thread(store: OrderStore, url: str) -> threading.Thread | None:

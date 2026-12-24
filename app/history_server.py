@@ -505,7 +505,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as load_error:
             logging.getLogger(__name__).error("Cannot load orders: %s", load_error)
             all_orders, error = [], orders_page.ERROR_STORAGE
-        self.send_page(orders_page.render_orders_page(all_orders, show_hidden="hidden" in qs, error=error))
+        self.send_page(orders_page.render_orders_page(all_orders, show_hidden="hidden" in qs, error=error, import_status=ORDER_STORE.import_status))
 
     def send_page(self, page):
         """Answer with an HTML page."""
@@ -514,12 +514,29 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(page.encode("utf-8"))
 
+    def is_foreign_request(self):
+        """Tell whether a page from another website has sent this request.
+
+        Browsers attach these headers and a website cannot change them. Requests
+        without them come from tools such as curl, not from a website.
+        """
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if fetch_site is not None:
+            return fetch_site not in ("same-origin", "none")
+        origin = self.headers.get("Origin")
+        return origin is not None and urllib.parse.urlsplit(origin).netloc.lower() != self.headers.get("Host", "").lower()
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         params = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
         redirect_to = params.get("redirect", ["/"])[0]
         if not redirect_to.startswith("/"):
             redirect_to = "/"
+
+        if self.is_foreign_request():
+            logging.getLogger(__name__).warning("Rejected a change that was sent by another website")
+            self.send_error(403, "Changes are only accepted from this page")
+            return
 
         if self.path in order_form.FORM_PATHS:
             page = order_form.handle_form_post(ORDER_STORE, self.path, params)

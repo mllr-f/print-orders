@@ -13,7 +13,8 @@ It uses the Python standard library only and has two data sources:
 
 > **There is no login, and the UI can delete history entries.** Run it only in
 > your local network. It needs outgoing connections only, so do not forward a
-> port to it.
+> port to it. Changes sent by other websites are rejected. A reverse proxy must
+> therefore pass on the original `Host` header.
 
 ## Installation
 
@@ -134,6 +135,13 @@ without the form, and "Bearbeiten" changes its details, for example the link. Us
 "Kopieren" to give the print the same name as the order. Hidden orders can be
 restored or deleted. Deleting removes everything except the ID, which is needed so
 that the order is not imported again. The answer in Google Forms is not deleted.
+
+At most 20 new requests are imported at a time, and none while 200 orders are
+unfinished. This protects the list from spam. The tab shows a notice if requests
+are waiting or if the import has failed. To stop spam, turn off "Accepting
+responses" in the form, delete the spam answers there and run `updateExport` once in
+the Apps Script project. The export is otherwise only rewritten when someone submits
+the form.
 
 **Updating the form:** replace the code in the same Apps Script project with the
 new version of the file and run `updateForm`. The links stay the same.

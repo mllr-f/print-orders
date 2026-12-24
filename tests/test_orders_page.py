@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -186,6 +187,33 @@ class HttpTest(HttpServerTestCase):
         before = self.path.read_bytes()
         self.assertIn("error=missing", self.post("/orders/delete", order_id="order-1")[0])
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_changes_from_other_websites_are_rejected(self) -> None:
+        log = Path(history_server.JOBS_PATH)
+        log.write_text("{}\n", encoding="utf-8")
+        before = self.path.read_bytes()
+        own_origin = self.base
+        foreign = ({"Origin": "https://evil.example"}, {"Origin": "null"}, {"Origin": "http://127.0.0.1:1"}, {"Origin": own_origin, "Sec-Fetch-Site": "cross-site"},
+                   {"Sec-Fetch-Site": "same-site"})
+        for headers in foreign:
+            for path in ("/reset", "/delete", "/orders/hide", "/orders/new"):
+                with self.subTest(headers=headers, path=path), self.assertLogs(level="WARNING"), self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(urllib.request.Request(self.base + path, b"order_id=order-1&first_name=x&quantity=1", headers), timeout=5)
+                self.assertEqual(caught.exception.code, 403)
+                caught.exception.close()
+        self.assertEqual((log.read_text(encoding="utf-8"), self.path.read_bytes()), ("{}\n", before))
+        for headers in ({"Origin": own_origin}, {"Origin": own_origin, "Sec-Fetch-Site": "same-origin"}, {}):
+            with self.subTest(headers=headers):
+                self.store.update("order-1", {"hidden": False})
+                urllib.request.urlopen(urllib.request.Request(self.base + "/orders/hide", b"order_id=order-1", headers), timeout=5).close()
+                self.assertTrue(self.store.load()[0]["hidden"])
+
+    def test_import_problems_are_shown(self) -> None:
+        self.assertNotIn('class="notice"', self.get("/orders"))
+        for status, text in ((orders.ImportStatus(failed=True), "fehlgeschlagen"), (orders.ImportStatus(waiting=7), "7 weitere Anfragen warten"),
+                             (orders.ImportStatus(waiting=7, list_is_full=True), "200 Aufträge nicht erledigt")):
+            self.store.import_status = status
+            self.assertIn(text, self.get("/orders"))
 
     def test_idle_connection_does_not_block_others(self) -> None:
         with socket.create_connection(self.address, timeout=5):
