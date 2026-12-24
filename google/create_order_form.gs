@@ -110,11 +110,11 @@ function updateForm() {
     if (itemIds[field.key]) {
       return;
     }
-    const item = addField_(form, field);
-    form.moveItem(item, position);
+    const item = findUnregisteredItem_(form, field, itemIds) || addField_(form, field);
+    // Saved before the move, so a failed move does not add the field twice.
     itemIds[field.key] = item.getId();
-    // Saved after each field, so a failed run does not add a field twice.
     properties.setProperty(PROPERTY_ITEM_IDS, JSON.stringify(itemIds));
+    form.moveItem(item.getIndex(), position);
     console.log('Added field: ' + field.title);
   });
   updateExport();
@@ -159,6 +159,12 @@ function updateExport() {
   } finally {
     lock.releaseLock();
   }
+}
+
+/** Finds a question that an earlier run has added without storing its ID. */
+function findUnregisteredItem_(form, field, itemIds) {
+  const registeredIds = Object.values(itemIds);
+  return form.getItems().find((item) => item.getTitle() === field.title && !registeredIds.includes(item.getId()));
 }
 
 /** Adds one question to the form and returns the created item. */
