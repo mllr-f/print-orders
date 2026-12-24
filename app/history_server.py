@@ -5,10 +5,11 @@ import json
 import logging
 import os
 import re
+import threading
 import urllib.parse
 import urllib.request
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import orders
@@ -25,6 +26,10 @@ SPOOLMAN_URL = os.environ.get("SPOOLMAN_URL", "http://spoolman:8000/api/v1").rst
 DEFAULT_KWH_PRICE = float(os.environ.get("KWH_PRICE", "0.30"))
 DEFAULT_PRINTER_WATTS = float(os.environ.get("PRINTER_WATTS", "120"))
 PORT = int(os.environ.get("PORT", "8085"))
+CONNECTION_TIMEOUT = 30  # s, closes connections that a browser opens but does not use
+
+# Changes read, modify and write whole files, so only one may run at a time.
+CHANGE_LOCK = threading.Lock()
 
 
 def load_settings():
@@ -486,6 +491,8 @@ def render_spools_html(items):
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = CONNECTION_TIMEOUT
+
     def log_message(self, format, *args):
         return
 
@@ -510,6 +517,15 @@ class Handler(BaseHTTPRequestHandler):
         if not redirect_to.startswith("/"):
             redirect_to = "/"
 
+        with CHANGE_LOCK:
+            redirect_to = self.apply_change(params, redirect_to)
+
+        self.send_response(303)
+        self.send_header("Location", redirect_to)
+        self.end_headers()
+
+    def apply_change(self, params, redirect_to):
+        """Store the change that was posted and return the path to redirect to."""
         if self.path == "/delete":
             job_key = params.get("job_key", [""])[0]
             if job_key:
@@ -534,10 +550,7 @@ class Handler(BaseHTTPRequestHandler):
                 save_settings(p, w)
             except Exception:
                 pass
-
-        self.send_response(303)
-        self.send_header("Location", redirect_to)
-        self.end_headers()
+        return redirect_to
 
     def render_row(self, r, current_url):
         badge = "ok" if r["status"] == "FINISH" else "fail"
@@ -824,7 +837,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(page.encode("utf-8"))
 
 
+def create_server(address):
+    """Create the web server for a (host, port) address.
+
+    It uses one thread per connection. Browsers open spare connections in
+    advance, and a single idle one would block a server without threads.
+    """
+    return ThreadingHTTPServer(address, Handler)
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     orders.start_import_thread(ORDER_STORE, ORDERS_CSV_URL)
-    HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    create_server(("0.0.0.0", PORT)).serve_forever()

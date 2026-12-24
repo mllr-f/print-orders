@@ -135,6 +135,26 @@ class StoreTest(unittest.TestCase):
                     self._add(f"order-1,2026-12-24T12:00:00Z,Alex,,{DRAGON_LINK},,1,")
                 self.assertEqual(self.path.read_text(encoding="utf-8"), content)
 
+    def test_locked_file_is_retried(self) -> None:
+        row = f"order-1,2026-12-24T12:00:00Z,Alex,,{DRAGON_LINK},,1,"
+        real_replace = orders.os.replace
+        with mock.patch.object(orders, "REPLACE_PAUSE", 0):
+            with mock.patch.object(orders.os, "replace", side_effect=PermissionError("locked")), self.assertRaises(PermissionError):
+                self._add(row)
+            self.assertEqual(self.store.load(), [])
+            outcomes = iter([PermissionError("locked"), None])
+
+            def replace_on_second_try(source: Path, target: Path) -> None:
+                """Fail once like a locked file, then replace it."""
+                error = next(outcomes)
+                if error:
+                    raise error
+                real_replace(source, target)
+
+            with mock.patch.object(orders.os, "replace", side_effect=replace_on_second_try):
+                self.assertEqual(self._add(row), 1)
+        self.assertEqual(len(self.store.load()), 1)
+
     def test_failed_fetch_changes_nothing_and_hides_link(self) -> None:
         self._add(f"order-1,2026-12-24T12:00:00Z,Alex,,{DRAGON_LINK},,1,")
         before = self.path.read_bytes()

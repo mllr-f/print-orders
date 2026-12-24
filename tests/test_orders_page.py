@@ -1,12 +1,12 @@
 """Tests for the orders tab, including the HTTP routes. All orders are invented."""
 
+import socket
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.parse
 import urllib.request
-from http.server import HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -65,9 +65,10 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn('"><script', page)
 
     def test_only_web_links_are_clickable(self) -> None:
-        for link in ("javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "example.org/a", "http://[broken"):
+        for link in ("javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "http://[broken", "no link", "example.org:alert(1)"):
             with self.subTest(link=link):
                 self.assertNotIn("href=\"" + link[:8], self._page(_request(1, model_link=link)))
+        self.assertIn('href="https://makerworld.com/en/models/1"', self._page(_request(1, model_link="makerworld.com/en/models/1")))
         page = self._page(_request(1, model_link="https://www.printables.com/model/1-a", note="see https://example.org/?a=1&b=2 thanks"))
         self.assertIn('href="https://www.printables.com/model/1-a" target="_blank" rel="noopener noreferrer">Modell auf printables.com', page)
         self.assertIn('href="https://example.org/?a=1&amp;b=2"', page)
@@ -95,7 +96,8 @@ class HttpTest(unittest.TestCase):
         spools = mock.patch.object(history_server, "fetch_spools", return_value={})
         self.fetch_spools = spools.start()
         self.addCleanup(spools.stop)
-        server = HTTPServer(("127.0.0.1", 0), history_server.Handler)
+        server = history_server.create_server(("127.0.0.1", 0))
+        self.address = server.server_address
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -136,6 +138,19 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.store.add_new([_request(1)]), 0)
         self._post("/orders/restore", order_id="order-1")
         self.assertIn("Order 1", self._get("/orders"))
+
+    def test_idle_connection_does_not_block_others(self) -> None:
+        with socket.create_connection(self.address, timeout=5):
+            self.assertIn("Order 1", self._get("/orders"))
+
+    def test_parallel_changes_are_all_stored(self) -> None:
+        keys = [f"2026-12-01 10:00:{second:02d}|Print" for second in range(20)]
+        threads = [threading.Thread(target=self._post, args=("/delete",), kwargs={"job_key": key}) for key in keys]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(history_server.load_hidden_jobs(), set(keys))
 
     def test_orders_page_does_not_need_spoolman(self) -> None:
         self._get("/orders")

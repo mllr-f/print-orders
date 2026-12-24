@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import threading
+import time
 import unicodedata
 import urllib.request
 from collections.abc import Iterable, Mapping
@@ -33,6 +34,8 @@ REQUIRED_COLUMNS = ("order_id", "submitted_at", "first_name", "model_link", "qua
 POLL_INTERVAL = 300  # s, Google caches the published CSV for the same time
 REQUEST_TIMEOUT = 15  # s
 MAX_CSV_SIZE = 2 * 1024 * 1024  # bytes
+REPLACE_ATTEMPTS = 10
+REPLACE_PAUSE = 0.05  # s
 MAX_TEXT_LENGTH = 2000  # characters per answer
 MAX_NAME_LENGTH = 40  # characters, keeps names short enough to type as a print name
 MAX_QUANTITY = 99  # pieces, same limit as in the form
@@ -182,7 +185,7 @@ class OrderStore:
             json.dump(orders, file, indent=2, ensure_ascii=False)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary_path, self._path)
+        _replace_file(temporary_path, self._path)
 
 
 def parse_orders_csv(text: str) -> list[Order]:
@@ -401,6 +404,22 @@ def start_import_thread(store: OrderStore, url: str) -> threading.Thread | None:
     thread.start()
     LOGGER.info("Order import is on, interval %d s", POLL_INTERVAL)
     return thread
+
+
+def _replace_file(source: Path, target: Path) -> None:
+    """Replace a file, with retries for Windows.
+
+    Windows refuses this while another program reads the target, for example a
+    sync client or a virus scanner. That usually takes only a moment.
+    """
+    for attempt in range(1, REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS:
+                raise
+            time.sleep(REPLACE_PAUSE)
 
 
 def _parse_row(row: dict[str, str | None]) -> Order:

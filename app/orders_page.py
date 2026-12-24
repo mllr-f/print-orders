@@ -36,6 +36,9 @@ STATUS_LABELS = {STATUS_IN_PROGRESS: "In Arbeit", STATUS_OPEN: "Offen", STATUS_P
 
 _URL_IN_TEXT = re.compile(r"(https?://[^\s<>\"']+)", re.IGNORECASE)
 
+# Google Forms also accepts links without a scheme, such as "makerworld.com/en"
+_LINK_WITHOUT_SCHEME = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?", re.IGNORECASE)
+
 _CSS = """
   * { box-sizing: border-box; }
   body { font-family: system-ui, sans-serif; background: #111827; color: #f3f4f6; margin: 0; padding: 24px; }
@@ -76,10 +79,13 @@ _CSS = """
   @media (max-width: 700px) { body { padding: 14px; } .order { grid-template-columns: minmax(0, 1fr); } .side { margin-left: 0; } }
 """
 
+# Status, price and payment are linked to their form by the "form" attribute only.
+# Their events never pass the form element, so the listener is on the document.
 # navigator.clipboard only works with HTTPS, but the UI runs on plain HTTP in the local network.
 _JS = """
-  document.querySelectorAll('form.order-form').forEach(function (form) {
-    form.addEventListener('change', function () { form.requestSubmit(); });
+  document.addEventListener('change', function (event) {
+    var form = event.target.form;
+    if (form && form.classList.contains('order-form')) { form.requestSubmit(); }
   });
   document.querySelectorAll('button.copy').forEach(function (button) {
     button.addEventListener('click', function () {
@@ -273,6 +279,8 @@ def _render_model(order: Order) -> str:
     link = order.get("model_link") or ""
     link_html = ""
     if link:
+        if _LINK_WITHOUT_SCHEME.fullmatch(link):
+            link = f"https://{link}"
         host = _host_of_web_link(link)
         shown = (
             f'<a href="{html.escape(link, quote=True)}" target="_blank" rel="noopener noreferrer">Modell auf {html.escape(host)} öffnen</a>'
