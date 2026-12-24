@@ -40,6 +40,7 @@ MAX_TEXT_LENGTH = 2000  # characters per answer
 MAX_NAME_LENGTH = 40  # characters, keeps names short enough to type as a print name
 MAX_QUANTITY = 99  # pieces, same limit as in the form
 MAX_PRICE = 10_000  # EUR, catches typing errors
+MAX_PARTS_LENGTH = 300  # characters
 
 _ORDER_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PRICE = re.compile(r"[0-9]{1,5}(?:[.,][0-9]{1,2})?")
@@ -235,8 +236,10 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
     ----------
     form : mapping of str to str
         Values of ``name``, ``first_name``, ``status``, ``price`` (EUR, comma or
-        point) and ``paid``. An empty price removes the price. ``paid`` is only
-        present if its box is checked, as usual in HTML forms.
+        point), ``paid``, ``extra_parts`` (parts that are not printed) and
+        ``parts_to_order``. An empty price removes the price. ``paid`` and
+        ``parts_to_order`` are only present if their box is checked, as usual in
+        HTML forms.
 
     Returns
     -------
@@ -265,7 +268,15 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
         price = float(price_text.replace(",", "."))
         if price > MAX_PRICE:
             raise InvalidOrderInput("price")
-    return {"name": name, "first_name": first_name, "status": status, "price_eur": price, "paid": "paid" in form}
+    return {
+        "name": name,
+        "first_name": first_name,
+        "status": status,
+        "price_eur": price,
+        "paid": "paid" in form,
+        "extra_parts": " ".join(form.get("extra_parts", "").split())[:MAX_PARTS_LENGTH],
+        "parts_to_order": "parts_to_order" in form,
+    }
 
 
 def name_match_key(name: str) -> str:
@@ -466,6 +477,8 @@ def _new_order(request: Order, used_keys: set[str]) -> Order:
         "status": STATUS_OPEN,
         "price_eur": None,
         "paid": False,
+        "extra_parts": "",
+        "parts_to_order": False,
         "hidden": False,
         "prints": [],
     }

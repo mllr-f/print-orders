@@ -128,7 +128,8 @@ that has already been imported.
 Every order gets a unique name: the one from the form, otherwise one derived from
 the model link, otherwise `Auftrag <first name>`.
 
-In the tab, changes are saved as soon as you leave a field. Use the button
+In the tab, changes are saved as soon as you leave a field. Parts that are not
+printed, such as screws, can be added there too. Use the button
 "Kopieren" to give the print the same name as the order. Hidden orders stay in the
 file, so they are not imported again.
 

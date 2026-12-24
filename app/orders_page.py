@@ -9,9 +9,9 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
-from orders import STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_PRINTED, InvalidOrderInput, Order, OrderStore, parse_order_form
+from orders import MAX_PARTS_LENGTH, STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_PRINTED, InvalidOrderInput, Order, OrderStore, parse_order_form
 
 LOGGER = logging.getLogger(__name__)
 
@@ -57,25 +57,32 @@ _CSS = """
   details.group { margin-bottom: 18px; }
   details.group > summary { cursor: pointer; font-weight: 700; padding: 6px 0 10px; }
   .order { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 8px 22px; background: #1f2937; border: 1px solid #374151;
-    border-left: 4px solid #6b7280; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; scroll-margin-top: 12px; }
-  .order.in_progress { border-left-color: #f59e0b; }
-  .order.open { border-left-color: #3b82f6; }
-  .order.printed { border-left-color: #10b981; }
-  .order:target { border-color: #93c5fd; }
+    border-left: 5px solid #6b7280; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
+  .order.open { background: #33232b; border-color: #5b343c; border-left-color: #f87171; }
+  .order.in_progress { background: #33301f; border-color: #5c5327; border-left-color: #facc15; }
+  .order.printed { background: #24473a; border-color: #3a6f58; border-left-color: #6ee7b7; }
+  .order.printed.paid { background: #142c22; border-color: #1d4a37; border-left-color: #15803d; }
   .name { display: flex; gap: 8px; }
   .name input { flex: 1; min-width: 0; font-size: 1.05rem; font-weight: 700; }
   .facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 8px 0; font-size: 0.9rem; }
   .facts input { width: 130px; }
   .text { margin: 6px 0; font-size: 0.92rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   .text b, .controls label { color: #9ca3af; font-weight: 400; font-size: 0.85rem; }
+  .parts { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; font-size: 0.92rem; }
+  .parts input[type=text] { flex: 1; min-width: 180px; }
+  .parts label, .parts span { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; }
+  .order .parts label:has(input:checked) { color: #fdba74; font-weight: 700; }
   .controls { display: grid; gap: 8px; align-content: start; }
   .controls label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .controls select, .controls input[type=text] { width: 120px; }
-  .name input, .facts input { background: transparent; border-color: transparent; padding-left: 4px; margin-left: -5px; }
-  .order:hover .name input, .order:hover .facts input, .name input:focus, .facts input:focus { background: #111827; border-color: #4b5563; }
+  .name input, .facts input, .parts input[type=text] { background: transparent; border-color: transparent; padding-left: 4px; margin-left: -5px; }
+  .order:hover .name input, .order:hover .facts input, .order:hover .parts input[type=text], .name input:focus, .facts input:focus, .parts input[type=text]:focus { background: #111827; border-color: #4b5563; }
   input[type=checkbox] { width: 18px; height: 18px; }
   button { background: transparent; color: #9ca3af; border: 1px solid #4b5563; border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 0.85rem; cursor: pointer; }
   button:hover { color: #f3f4f6; }
+  .order .muted, .order .text b, .order .parts, .order label, .order button { color: #c3c9d3; }
+  .order input { color: #f3f4f6; }
+  .order input::placeholder { color: #a3abb8; }
   @media (max-width: 700px) { body { padding: 14px; } .order { grid-template-columns: minmax(0, 1fr); } .side { margin-left: 0; } }
 """
 
@@ -83,10 +90,24 @@ _CSS = """
 # Their events never pass the form element, so the listener is on the document.
 # navigator.clipboard only works with HTTPS, but the UI runs on plain HTTP in the local network.
 _JS = """
+  var scrollKey = 'orders:scroll';
   document.addEventListener('change', function (event) {
     var form = event.target.form;
-    if (form && form.classList.contains('order-form')) { form.requestSubmit(); }
+    if (!form || !form.classList.contains('order-form')) { return; }
+    sessionStorage.setItem(scrollKey, window.scrollY);
+    form.requestSubmit();
   });
+  // Saving reloads the page, so opened groups and the position are kept for this browser tab.
+  document.querySelectorAll('details.group').forEach(function (group) {
+    var key = 'orders:group:' + group.dataset.status;
+    var stored = sessionStorage.getItem(key);
+    if (stored !== null) { group.open = stored === 'open'; }
+    group.addEventListener('toggle', function () { sessionStorage.setItem(key, group.open ? 'open' : 'closed'); });
+  });
+  if (sessionStorage.getItem(scrollKey) !== null) {
+    window.scrollTo(0, Number(sessionStorage.getItem(scrollKey)));
+    sessionStorage.removeItem(scrollKey);
+  }
   document.querySelectorAll('button.copy').forEach(function (button) {
     button.addEventListener('click', function () {
       var input = button.parentElement.querySelector('input');
@@ -123,15 +144,13 @@ def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]
         else:
             store.update(order_id, {"hidden": path == PATH_HIDE})
     except InvalidOrderInput as error:
-        return f"/orders?error={error.field}#{quote(order_id, safe='')}"
+        return f"/orders?error={error.field}"
     except KeyError:
         return f"/orders?error={ERROR_MISSING}"
     except (OSError, ValueError) as error:
         LOGGER.error("Cannot change order: %s", error)
         return f"/orders?error={ERROR_STORAGE}"
-    if path == PATH_UPDATE:
-        return f"/orders#{quote(order_id, safe='')}"
-    return "/orders" if path == PATH_HIDE else "/orders?hidden=1"
+    return "/orders?hidden=1" if path == PATH_RESTORE else "/orders"
 
 
 def count_open_orders(store: OrderStore) -> int | None:
@@ -223,7 +242,9 @@ def _render_groups(orders: Sequence[Order]) -> str:
         if group:
             is_open = "" if status == STATUS_PRINTED else " open"
             cards = "".join(_render_order(order) for order in group)
-            parts.append(f'<details class="group"{is_open}><summary>{label} ({len(group)})</summary>{cards}</details>')
+            unpaid = sum(1 for order in group if not order.get("paid")) if status == STATUS_PRINTED else 0
+            unpaid_html = f' <span class="muted">· {unpaid} nicht bezahlt</span>' if unpaid else ""
+            parts.append(f'<details class="group" data-status="{status}"{is_open}><summary>{label} ({len(group)}){unpaid_html}</summary>{cards}</details>')
     return "".join(parts)
 
 
@@ -237,7 +258,7 @@ def _render_order(order: Order) -> str:
     material = order.get("color_material")
     material_html = f"<span>{html.escape(material)}</span>" if material else ""
     return f"""
-  <div class="order {html.escape(status, quote=True)}" id="{order_id}">
+  <div class="order {html.escape(status, quote=True)}{" paid" if order.get("paid") else ""}" id="{order_id}">
     <form class="order-form" id="form-{order_id}" method="post" action="{PATH_UPDATE}">
       <input type="hidden" name="order_id" value="{order_id}">
       <div class="name">
@@ -250,6 +271,10 @@ def _render_order(order: Order) -> str:
         <span class="muted">{_format_time(order.get("submitted_at", ""))}</span>
       </div>
       {_render_model(order)}{_render_text("Anmerkung", order.get("note"))}
+      <div class="parts"><span>Zusatzteile:</span>
+        <input type="text" name="extra_parts" value="{html.escape(order.get("extra_parts", ""), quote=True)}" aria-label="Zusatzteile" placeholder="z. B. Lampenkit oder Schrauben" maxlength="{MAX_PARTS_LENGTH}" autocomplete="off">
+        <label><input type="checkbox" name="parts_to_order"{" checked" if order.get("parts_to_order") else ""}> noch bestellen</label>
+      </div>
     </form>
     <div class="controls">
       <label>Status <select name="status" form="form-{order_id}">{options}</select></label>

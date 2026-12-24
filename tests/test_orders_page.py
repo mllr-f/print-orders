@@ -46,6 +46,12 @@ class FormTest(unittest.TestCase):
                 orders.parse_order_form({**FORM, field: value})
             self.assertEqual(caught.exception.field, field)
 
+    def test_extra_parts(self) -> None:
+        values = orders.parse_order_form({**FORM, "extra_parts": "  Lamp kit,\n 4 screws ", "parts_to_order": "on"})
+        self.assertEqual((values["extra_parts"], values["parts_to_order"]), ("Lamp kit, 4 screws", True))
+        values = orders.parse_order_form({**FORM, "extra_parts": "x" * 999})
+        self.assertEqual((len(values["extra_parts"]), values["parts_to_order"]), (orders.MAX_PARTS_LENGTH, False))
+
     def test_every_error_has_a_text(self) -> None:
         self.assertLessEqual({"name", "first_name", "status", "price", "missing", "storage"}, set(orders_page.ERROR_TEXTS))
 
@@ -72,6 +78,17 @@ class RenderTest(unittest.TestCase):
         page = self._page(_request(1, model_link="https://www.printables.com/model/1-a", note="see https://example.org/?a=1&b=2 thanks"))
         self.assertIn('href="https://www.printables.com/model/1-a" target="_blank" rel="noopener noreferrer">Modell auf printables.com', page)
         self.assertIn('href="https://example.org/?a=1&amp;b=2"', page)
+
+    def test_order_without_new_fields_is_shown(self) -> None:
+        order = orders._new_order(_request(1), set())
+        del order["extra_parts"], order["parts_to_order"], order["description"]
+        self.assertIn("Order 1", orders_page.render_orders_page([order], show_hidden=False))
+
+    def test_printed_group_is_closed_and_shows_unpaid(self) -> None:
+        printed = [{**orders._new_order(_request(n), set()), "status": "printed", "paid": n == 1} for n in (1, 2, 3)]
+        page = orders_page.render_orders_page(printed, show_hidden=False)
+        self.assertIn('data-status="printed"><summary>Gedruckt (3) <span class="muted">· 2 nicht bezahlt', page)
+        self.assertEqual(page.count('class="order printed paid"'), 1)
 
     def test_empty_error_and_unknown_error(self) -> None:
         self.assertIn("Noch keine Aufträge", self._page())
