@@ -96,8 +96,8 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn('class="error"', self._page(error="<b>x</b>"))
 
 
-class HttpTest(unittest.TestCase):
-    """Routes of the running server."""
+class HttpServerTestCase(unittest.TestCase):
+    """Starts the server with two invented orders in a temporary folder."""
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -120,49 +120,53 @@ class HttpTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.base = f"http://127.0.0.1:{server.server_port}"
 
-    def _get(self, path: str) -> str:
+    def get(self, path: str) -> str:
         """Return a page."""
         with urllib.request.urlopen(self.base + path, timeout=5) as response:
             return response.read().decode("utf-8")
 
-    def _post(self, path: str, **form: str) -> tuple[str, str]:
+    def post(self, path: str, **form: str) -> tuple[str, str]:
         """Post a form and return the final URL without host and the page."""
         with urllib.request.urlopen(self.base + path, urllib.parse.urlencode(form).encode(), timeout=5) as response:
             return response.url.removeprefix(self.base), response.read().decode("utf-8")
 
+
+class HttpTest(HttpServerTestCase):
+    """Routes of the running server."""
+
     def test_edit_order(self) -> None:
-        self._post("/orders/update", order_id="order-1", name="Order: 2", first_name="Kim", status="in_progress", price="2,50", paid="on")
+        self.post("/orders/update", order_id="order-1", name="Order: 2", first_name="Kim", status="in_progress", price="2,50", paid="on")
         first, second = self.store.load()
         self.assertEqual((first["name"], first["first_name"], first["status"], first["price_eur"], first["paid"]), ("Order 2 2", "Kim", "in_progress", 2.5, True))
         self.assertEqual((second["name"], second["status"]), ("Order 2", "open"))
-        self._post("/orders/update", order_id="order-1", name="Order 2 2", first_name="Kim", status="printed", price="")
+        self.post("/orders/update", order_id="order-1", name="Order 2 2", first_name="Kim", status="printed", price="")
         first = self.store.load()[0]
         self.assertEqual((first["name"], first["price_eur"], first["paid"]), ("Order 2 2", None, False))
-        self.assertIn("Aufträge (1)", self._get("/orders"))
+        self.assertIn("Aufträge (1)", self.get("/orders"))
 
     def test_rejected_changes_store_nothing(self) -> None:
         before = self.path.read_bytes()
-        url, page = self._post("/orders/update", order_id="order-1", **{**FORM, "price": "x"})
+        url, page = self.post("/orders/update", order_id="order-1", **{**FORM, "price": "x"})
         self.assertTrue(url.startswith("/orders?error=price"))
         self.assertIn("Der Preis ist ungültig", page)
-        self.assertIn("gibt es nicht mehr", self._post("/orders/update", order_id="order-9\r\nX: 1", **FORM)[1])
+        self.assertIn("gibt es nicht mehr", self.post("/orders/update", order_id="order-9\r\nX: 1", **FORM)[1])
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_hide_and_restore(self) -> None:
-        self._post("/orders/hide", order_id="order-1")
-        self.assertNotIn("Order 1", self._get("/orders"))
-        self.assertIn("Order 1", self._get("/orders?hidden=1"))
+        self.post("/orders/hide", order_id="order-1")
+        self.assertNotIn("Order 1", self.get("/orders"))
+        self.assertIn("Order 1", self.get("/orders?hidden=1"))
         self.assertEqual(self.store.add_new([_request(1)]), 0)
-        self._post("/orders/restore", order_id="order-1")
-        self.assertIn("Order 1", self._get("/orders"))
+        self.post("/orders/restore", order_id="order-1")
+        self.assertIn("Order 1", self.get("/orders"))
 
     def test_idle_connection_does_not_block_others(self) -> None:
         with socket.create_connection(self.address, timeout=5):
-            self.assertIn("Order 1", self._get("/orders"))
+            self.assertIn("Order 1", self.get("/orders"))
 
     def test_parallel_changes_are_all_stored(self) -> None:
         keys = [f"2026-12-01 10:00:{second:02d}|Print" for second in range(20)]
-        threads = [threading.Thread(target=self._post, args=("/delete",), kwargs={"job_key": key}) for key in keys]
+        threads = [threading.Thread(target=self.post, args=("/delete",), kwargs={"job_key": key}) for key in keys]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -170,15 +174,15 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(history_server.load_hidden_jobs(), set(keys))
 
     def test_orders_page_does_not_need_spoolman(self) -> None:
-        self._get("/orders")
+        self.get("/orders")
         self.fetch_spools.assert_not_called()
 
     def test_damaged_file_breaks_neither_page(self) -> None:
         self.path.write_text("[{", encoding="utf-8")
         with self.assertLogs(level="ERROR"):
-            self.assertIn("Auftragsdatei kann nicht gelesen", self._get("/orders"))
-            self.assertIn("Druckkosten-Historie", self._get("/"))
-            self.assertIn("error=storage", self._post("/orders/hide", order_id="order-1")[0])
+            self.assertIn("Auftragsdatei kann nicht gelesen", self.get("/orders"))
+            self.assertIn("Druckkosten-Historie", self.get("/"))
+            self.assertIn("error=storage", self.post("/orders/hide", order_id="order-1")[0])
         self.assertEqual(self.path.read_text(encoding="utf-8"), "[{")
 
 

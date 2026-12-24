@@ -9,12 +9,14 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
-from orders import MAX_PARTS_LENGTH, STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_PRINTED, InvalidOrderInput, Order, OrderStore, parse_order_form
+from orders import MAX_PARTS_LENGTH, STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_PRINTED, InvalidOrderInput, Order, OrderStore, parse_order_form, web_link
 
 LOGGER = logging.getLogger(__name__)
 
+PATH_NEW = "/orders/new"
+PATH_EDIT = "/orders/edit"
 PATH_UPDATE = "/orders/update"
 PATH_HIDE = "/orders/hide"
 PATH_RESTORE = "/orders/restore"
@@ -27,6 +29,8 @@ ERROR_TEXTS = {
     "first_name": "Der Vorname darf nicht leer sein.",
     "status": "Unbekannter Status.",
     "price": "Der Preis ist ungültig. Beispiel: 2,50",
+    "model_link": "Der Link ist ungültig. Beispiel: https://www.printables.com/model/3161-3d-benchy",
+    "quantity": "Die Anzahl muss eine Zahl von 1 bis 99 sein.",
     ERROR_MISSING: "Diesen Auftrag gibt es nicht mehr.",
     ERROR_STORAGE: "Die Auftragsdatei kann nicht gelesen oder geschrieben werden. Details stehen im Log.",
 }
@@ -35,9 +39,6 @@ ERROR_TEXTS = {
 STATUS_LABELS = {STATUS_IN_PROGRESS: "In Arbeit", STATUS_OPEN: "Offen", STATUS_PRINTED: "Gedruckt"}
 
 _URL_IN_TEXT = re.compile(r"(https?://[^\s<>\"']+)", re.IGNORECASE)
-
-# Google Forms also accepts links without a scheme, such as "makerworld.com/en"
-_LINK_WITHOUT_SCHEME = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?", re.IGNORECASE)
 
 _CSS = """
   * { box-sizing: border-box; }
@@ -80,6 +81,13 @@ _CSS = """
   input[type=checkbox] { width: 18px; height: 18px; }
   button { background: transparent; color: #9ca3af; border: 1px solid #4b5563; border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 0.85rem; cursor: pointer; }
   button:hover { color: #f3f4f6; }
+  .primary { background: #3b82f6; color: #fff; border: 1px solid #3b82f6; border-radius: 8px; padding: 7px 14px; font-size: 0.88rem; font-weight: 600; text-decoration: none; }
+  .buttons { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.88rem; }
+  .details { display: grid; gap: 14px; max-width: 640px; background: #1f2937; border: 1px solid #374151; border-radius: 10px; padding: 18px; }
+  .details label { display: grid; gap: 5px; font-size: 0.9rem; color: #c3c9d3; }
+  .details .row { display: grid; grid-template-columns: 1fr 110px; gap: 14px; }
+  .details input, .details textarea { width: 100%; background: #111827; color: #f3f4f6; border: 1px solid #4b5563; border-radius: 6px; padding: 7px 9px; font: inherit; }
+  .details textarea { min-height: 74px; resize: vertical; }
   .order .muted, .order .text b, .order .parts, .order label, .order button { color: #c3c9d3; }
   .order input { color: #f3f4f6; }
   .order input::placeholder { color: #a3abb8; }
@@ -216,20 +224,54 @@ def render_orders_page(orders: Sequence[Order], show_hidden: bool, error: str = 
     visible = [order for order in orders if not order.get("hidden")]
     hidden = [order for order in orders if order.get("hidden")]
     open_count = sum(1 for order in visible if order.get("status") != STATUS_PRINTED)
-    error_html = f'<div class="error" role="alert">{html.escape(ERROR_TEXTS[error])}</div>' if error in ERROR_TEXTS else ""
     if show_hidden:
         content = "".join(_render_hidden_order(order) for order in hidden) or '<div class="empty">Keine ausgeblendeten Aufträge.</div>'
         side_link = '<a class="side" href="/orders">← Zurück zu den Aufträgen</a>'
     else:
         content = _render_groups(visible)
-        side_link = f'<a class="side" href="/orders?hidden=1">Ausgeblendete ({len(hidden)})</a>'
+        side_link = f'<a class="primary" href="{PATH_NEW}">+ Neuer Auftrag</a><a class="side" href="/orders?hidden=1">Ausgeblendete ({len(hidden)})</a>'
+    body = f'<div class="top"><h1>Aufträge</h1>{render_navigation("orders", open_count)}{side_link}</div>{render_error(error)}{content}'
+    return render_document("Aufträge", body, _JS)
+
+
+def render_document(title: str, body: str, script: str = "") -> str:
+    """Wrap content in a complete page with the style of the orders tab.
+
+    Parameters
+    ----------
+    title : str
+        Plain text for the browser tab.
+    body : str
+        HTML content. The caller must have escaped it.
+    script : str, optional
+        JavaScript that runs after the content.
+
+    Returns
+    -------
+    str
+        Complete HTML document.
+    """
     return f"""<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Aufträge</title><style>{_CSS}</style></head><body><div class="wrap">
-  <div class="top"><h1>Aufträge</h1>{render_navigation("orders", open_count)}{side_link}</div>
-  {error_html}
-  {content}
-</div><script>{_JS}</script></body></html>"""
+<title>{html.escape(title)}</title><style>{_CSS}</style></head><body><div class="wrap">
+  {body}
+</div><script>{script}</script></body></html>"""
+
+
+def render_error(error: str) -> str:
+    """Render an error message.
+
+    Parameters
+    ----------
+    error : str
+        Code from `ERROR_TEXTS`.
+
+    Returns
+    -------
+    str
+        HTML of the message. Empty for unknown codes.
+    """
+    return f'<div class="error" role="alert">{html.escape(ERROR_TEXTS[error])}</div>' if error in ERROR_TEXTS else ""
 
 
 def _render_groups(orders: Sequence[Order]) -> str:
@@ -280,7 +322,7 @@ def _render_order(order: Order) -> str:
       <label>Status <select name="status" form="form-{order_id}">{options}</select></label>
       <label>Preis (€) <input type="text" name="price" form="form-{order_id}" value="{price_text}" inputmode="decimal" autocomplete="off"></label>
       <label>Bezahlt <input type="checkbox" name="paid" form="form-{order_id}"{" checked" if order.get("paid") else ""}></label>
-      {_render_button(PATH_HIDE, order_id, "Ausblenden")}
+      <div class="buttons">{_render_button(PATH_HIDE, order_id, "Ausblenden")}<a href="{PATH_EDIT}?id={quote(order["id"], safe="")}">Bearbeiten</a></div>
     </div>
   </div>"""
 
@@ -304,12 +346,11 @@ def _render_model(order: Order) -> str:
     link = order.get("model_link") or ""
     link_html = ""
     if link:
-        if _LINK_WITHOUT_SCHEME.fullmatch(link):
-            link = f"https://{link}"
-        host = _host_of_web_link(link)
+        safe_link = web_link(link)
+        host = (urlsplit(safe_link).hostname or "").removeprefix("www.")
         shown = (
-            f'<a href="{html.escape(link, quote=True)}" target="_blank" rel="noopener noreferrer">Modell auf {html.escape(host)} öffnen</a>'
-            if host
+            f'<a href="{html.escape(safe_link, quote=True)}" target="_blank" rel="noopener noreferrer">Modell auf {html.escape(host)} öffnen</a>'
+            if safe_link
             else f"<b>Link:</b> {html.escape(link)}"
         )
         link_html = f'<div class="text">{shown}</div>'
@@ -325,16 +366,6 @@ def _render_text(label: str, text: str | None) -> str:
         escaped = html.escape(part, quote=True)
         parts.append(f'<a href="{escaped}" target="_blank" rel="noopener noreferrer">{escaped}</a>' if _URL_IN_TEXT.fullmatch(part) else escaped)
     return f'<div class="text"><b>{label}:</b> {"".join(parts)}</div>'
-
-
-def _host_of_web_link(link: str) -> str:
-    """Return the host of an http(s) link and an empty string for anything else."""
-    try:
-        parts = urlsplit(link)
-        host = parts.hostname or ""
-    except ValueError:
-        return ""
-    return host.removeprefix("www.") if parts.scheme in ("http", "https") else ""
 
 
 def _format_time(submitted_at: str) -> str:

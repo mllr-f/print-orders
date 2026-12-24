@@ -12,6 +12,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import order_form
 import orders
 import orders_page
 
@@ -504,7 +505,10 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as load_error:
             logging.getLogger(__name__).error("Cannot load orders: %s", load_error)
             all_orders, error = [], orders_page.ERROR_STORAGE
-        page = orders_page.render_orders_page(all_orders, show_hidden="hidden" in qs, error=error)
+        self.send_page(orders_page.render_orders_page(all_orders, show_hidden="hidden" in qs, error=error))
+
+    def send_page(self, page):
+        """Answer with an HTML page."""
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -516,6 +520,13 @@ class Handler(BaseHTTPRequestHandler):
         redirect_to = params.get("redirect", ["/"])[0]
         if not redirect_to.startswith("/"):
             redirect_to = "/"
+
+        if self.path in order_form.FORM_PATHS:
+            page = order_form.handle_form_post(ORDER_STORE, self.path, params)
+            if page is not None:
+                self.send_page(page)
+                return
+            redirect_to = "/orders"
 
         with CHANGE_LOCK:
             redirect_to = self.apply_change(params, redirect_to)
@@ -597,6 +608,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/orders":
             self.send_orders_page(qs)
+            return
+        if parsed.path in order_form.FORM_PATHS:
+            page = order_form.open_form(ORDER_STORE, parsed.path, qs.get("id", [""])[0])
+            if page is None:
+                self.send_orders_page({"error": [orders_page.ERROR_MISSING]})
+            else:
+                self.send_page(page)
             return
 
         kwh_price, printer_watts = load_settings()

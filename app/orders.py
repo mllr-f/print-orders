@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 import unicodedata
@@ -47,6 +48,8 @@ _PRICE = re.compile(r"[0-9]{1,5}(?:[.,][0-9]{1,2})?")
 _MODEL_FILE_SUFFIX = re.compile(r"\.(?:gcode\.3mf|3mf|gcode|stl|step|stp|obj|zip)$", re.IGNORECASE)
 _PLATE_SUFFIX = re.compile(r"[ _-]+plate[ _-]?\d+$", re.IGNORECASE)
 _FORBIDDEN_NAME_CHARACTERS = re.compile(r'[<>:"/\\|?*\[\]\x00-\x1f\x7f]')
+# Google Forms also accepts links without a scheme, such as "makerworld.com/en"
+_LINK_WITHOUT_SCHEME = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?", re.IGNORECASE)
 _SLUG_AFTER_ID = re.compile(r"^\d+-(.+)$")
 _LOWERCASE_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
 
@@ -135,6 +138,51 @@ class OrderStore:
             if added:
                 self._write(orders)
             return added
+
+    def create(self, details: Order) -> str:
+        """Add an order that did not come from the form.
+
+        Parameters
+        ----------
+        details : dict
+            Values as returned by `parse_order_details`.
+
+        Returns
+        -------
+        str
+            ID of the new order. It starts with ``manual-``, so it cannot collide
+            with an imported one.
+
+        Raises
+        ------
+        ValueError
+            If the existing file is damaged.
+        OSError
+            If the file cannot be read or written.
+        """
+        order_id = f"manual-{secrets.token_hex(8)}"
+        submitted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.add_new([{"id": order_id, "submitted_at": submitted_at, **details}])
+        return order_id
+
+    def edit(self, order_id: str, details: Order) -> None:
+        """Replace the details of an order, for example to add a link later.
+
+        Parameters
+        ----------
+        order_id : str
+            ID of the order.
+        details : dict
+            Values as returned by `parse_order_details`. Without a name, the
+            order is named like a new one.
+
+        Raises
+        ------
+        KeyError, ValueError, OSError
+            As in `update`.
+        """
+        changes = {key: value for key, value in details.items() if key != "requested_name"}
+        self.update(order_id, {**changes, "name": _choose_name(details)})
 
     def update(self, order_id: str, changes: Mapping[str, Any]) -> None:
         """Change local fields of one order.
@@ -254,9 +302,7 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
     name = _clean_name(form.get("name", ""))
     if not name_match_key(name):
         raise InvalidOrderInput("name")
-    first_name = " ".join(form.get("first_name", "").split())[:MAX_NAME_LENGTH]
-    if not first_name:
-        raise InvalidOrderInput("first_name")
+    first_name = _parse_first_name(form)
     status = form.get("status", "")
     if status not in STATUSES:
         raise InvalidOrderInput("status")
@@ -277,6 +323,73 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
         "extra_parts": " ".join(form.get("extra_parts", "").split())[:MAX_PARTS_LENGTH],
         "parts_to_order": "parts_to_order" in form,
     }
+
+
+def parse_order_details(form: Mapping[str, str]) -> Order:
+    """Validate the details of an order that is entered or edited by hand.
+
+    Parameters
+    ----------
+    form : mapping of str to str
+        Values of ``name``, ``first_name``, ``model_link``, ``description``,
+        ``color_material``, ``quantity`` (pieces) and ``note``. Only
+        ``first_name`` and ``quantity`` are required.
+
+    Returns
+    -------
+    dict
+        The same keys, but with the name as ``requested_name``, for
+        `OrderStore.create` and `OrderStore.edit`.
+
+    Raises
+    ------
+    InvalidOrderInput
+        If a value is not valid.
+    """
+
+    def text(field: str) -> str:
+        """Return a trimmed and length-limited value with plain line breaks."""
+        return form.get(field, "").replace("\r\n", "\n").strip()[:MAX_TEXT_LENGTH]
+
+    first_name = _parse_first_name(form)
+    if text("name") and not name_match_key(_clean_name(text("name"))):
+        raise InvalidOrderInput("name")
+    if text("model_link") and not web_link(text("model_link")):
+        raise InvalidOrderInput("model_link")
+    quantity = _parse_quantity(text("quantity"))
+    if quantity is None:
+        raise InvalidOrderInput("quantity")
+    return {
+        "requested_name": text("name"),
+        "first_name": first_name,
+        "model_link": text("model_link"),
+        "description": text("description"),
+        "color_material": text("color_material"),
+        "quantity": quantity,
+        "note": text("note"),
+    }
+
+
+def web_link(link: str) -> str:
+    """Return a link that is safe to click.
+
+    Parameters
+    ----------
+    link : str
+        Link from a request. ``https://`` is added if it has no scheme.
+
+    Returns
+    -------
+    str
+        The http(s) link. Empty for anything else, such as ``javascript:``.
+    """
+    if _LINK_WITHOUT_SCHEME.fullmatch(link):
+        return f"https://{link}"
+    try:
+        parts = urlsplit(link)
+        return link if parts.scheme in ("http", "https") and parts.hostname else ""
+    except ValueError:
+        return ""
 
 
 def name_match_key(name: str) -> str:
@@ -449,8 +562,8 @@ def _parse_row(row: dict[str, str | None]) -> Order:
         raise ValueError(f"{order_id} has an invalid submitted_at") from error
     if submitted_at.tzinfo is None:
         raise ValueError(f"{order_id} has a submitted_at without time zone")
-    quantity = text("quantity")
-    if not re.fullmatch(r"[0-9]{1,2}", quantity) or not 1 <= int(quantity) <= MAX_QUANTITY:
+    quantity = _parse_quantity(text("quantity"))
+    if quantity is None:
         raise ValueError(f"{order_id} has an invalid quantity")
     return {
         "id": order_id,
@@ -460,20 +573,39 @@ def _parse_row(row: dict[str, str | None]) -> Order:
         "model_link": text("model_link"),
         "description": text("description"),
         "color_material": text("color_material"),
-        "quantity": int(quantity),
+        "quantity": quantity,
         "note": text("note"),
     }
 
 
-def _new_order(request: Order, used_keys: set[str]) -> Order:
-    """Combine a request with a unique name and the initial local state."""
+def _parse_first_name(form: Mapping[str, str]) -> str:
+    """Return the first name from a web form, which must not be empty."""
+    first_name = " ".join(form.get("first_name", "").split())[:MAX_NAME_LENGTH]
+    if not first_name:
+        raise InvalidOrderInput("first_name")
+    return first_name
+
+
+def _parse_quantity(text: str) -> int | None:
+    """Return the number of pieces, or None if it is not valid."""
+    if not re.fullmatch(r"[0-9]{1,2}", text) or not 1 <= int(text) <= MAX_QUANTITY:
+        return None
+    return int(text)
+
+
+def _choose_name(request: Order) -> str:
+    """Use the requested name, else one from the link, else the first name."""
     candidates = (request["requested_name"], name_from_link(request["model_link"]), f"Auftrag {request['first_name']}")
     # A name without letters and digits could never be matched with a print.
-    name = next((c for c in map(_clean_name, candidates) if name_match_key(c)), "Auftrag")
+    return next((c for c in map(_clean_name, candidates) if name_match_key(c)), "Auftrag")
+
+
+def _new_order(request: Order, used_keys: set[str]) -> Order:
+    """Combine a request with a unique name and the initial local state."""
     details = {key: value for key, value in request.items() if key != "requested_name"}
     return {
         **details,
-        "name": _unique_name(name, used_keys),
+        "name": _unique_name(_choose_name(request), used_keys),
         "status": STATUS_OPEN,
         "price_eur": None,
         "paid": False,

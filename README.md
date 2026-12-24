@@ -129,7 +129,8 @@ Every order gets a unique name: the one from the form, otherwise one derived fro
 the model link, otherwise `Auftrag <first name>`.
 
 In the tab, changes are saved as soon as you leave a field. Parts that are not
-printed, such as screws, can be added there too. Use the button
+printed, such as screws, can be added there too. "Neuer Auftrag" adds an order
+without the form, and "Bearbeiten" changes its details, for example the link. Use the button
 "Kopieren" to give the print the same name as the order. Hidden orders stay in the
 file, so they are not imported again.
 
