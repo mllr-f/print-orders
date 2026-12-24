@@ -1,8 +1,8 @@
 # print-orders
 
 Web UI for a home 3D printer. It shows the print history with filament and
-electricity cost. It also imports print requests from friends, collected with a
-Google Form. The tab that shows them is in development.
+electricity cost. The tab "Aufträge" shows print requests from friends, collected
+with a Google Form. Status, price and payment are stored only on your machine.
 
 It uses the Python standard library only and has two data sources:
 
@@ -127,6 +127,10 @@ that has already been imported.
 
 Every order gets a unique name: the one from the form, otherwise one derived from
 the model link, otherwise `Auftrag <first name>`.
+
+In the tab, changes are saved as soon as you leave a field. Use the button
+"Kopieren" to give the print the same name as the order. Hidden orders stay in the
+file, so they are not imported again.
 
 **Updating the form:** replace the code in the same Apps Script project with the
 new version of the file and run `updateForm`. The links stay the same.

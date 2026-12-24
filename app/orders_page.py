@@ -1,0 +1,312 @@
+"""HTML and form handling of the orders tab.
+
+Requests come from a public form, so every value is escaped and only http(s)
+links become clickable.
+"""
+
+import html
+import logging
+import re
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from urllib.parse import quote, urlsplit
+
+from orders import STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_PRINTED, InvalidOrderInput, Order, OrderStore, parse_order_form
+
+LOGGER = logging.getLogger(__name__)
+
+PATH_UPDATE = "/orders/update"
+PATH_HIDE = "/orders/hide"
+PATH_RESTORE = "/orders/restore"
+POST_PATHS = (PATH_UPDATE, PATH_HIDE, PATH_RESTORE)
+
+ERROR_STORAGE = "storage"
+ERROR_MISSING = "missing"
+ERROR_TEXTS = {
+    "name": "Der Auftragsname braucht mindestens einen Buchstaben oder eine Ziffer.",
+    "first_name": "Der Vorname darf nicht leer sein.",
+    "status": "Unbekannter Status.",
+    "price": "Der Preis ist ungültig. Beispiel: 2,50",
+    ERROR_MISSING: "Diesen Auftrag gibt es nicht mehr.",
+    ERROR_STORAGE: "Die Auftragsdatei kann nicht gelesen oder geschrieben werden. Details stehen im Log.",
+}
+
+# In the order in which the groups appear on the page
+STATUS_LABELS = {STATUS_IN_PROGRESS: "In Arbeit", STATUS_OPEN: "Offen", STATUS_PRINTED: "Gedruckt"}
+
+_URL_IN_TEXT = re.compile(r"(https?://[^\s<>\"']+)", re.IGNORECASE)
+
+_CSS = """
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; background: #111827; color: #f3f4f6; margin: 0; padding: 24px; }
+  .wrap { max-width: 1100px; margin: 0 auto; }
+  .top { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }
+  h1 { margin: 0; font-size: 1.4rem; }
+  a { color: #93c5fd; }
+  input[type=text], select { background: #111827; color: #f3f4f6; border: 1px solid #4b5563; border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 0.9rem; }
+  .tabs { display: inline-flex; background: #1f2937; border: 1px solid #374151; border-radius: 8px; overflow: hidden; }
+  .tab { padding: 7px 14px; text-decoration: none; color: #9ca3af; font-size: 0.88rem; font-weight: 600; }
+  .tab.active { background: #3b82f6; color: #fff; }
+  .side { margin-left: auto; font-size: 0.88rem; }
+  .muted { color: #9ca3af; font-size: 0.85rem; }
+  .error { background: #7f1d1d; color: #fecaca; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; }
+  .empty { background: #1f2937; border: 1px solid #374151; border-radius: 10px; padding: 20px; }
+  details.group { margin-bottom: 18px; }
+  details.group > summary { cursor: pointer; font-weight: 700; padding: 6px 0 10px; }
+  .order { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 8px 22px; background: #1f2937; border: 1px solid #374151;
+    border-left: 4px solid #6b7280; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; scroll-margin-top: 12px; }
+  .order.in_progress { border-left-color: #f59e0b; }
+  .order.open { border-left-color: #3b82f6; }
+  .order.printed { border-left-color: #10b981; }
+  .order:target { border-color: #93c5fd; }
+  .name { display: flex; gap: 8px; }
+  .name input { flex: 1; min-width: 0; font-size: 1.05rem; font-weight: 700; }
+  .facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 8px 0; font-size: 0.9rem; }
+  .facts input { width: 130px; }
+  .text { margin: 6px 0; font-size: 0.92rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .text b, .controls label { color: #9ca3af; font-weight: 400; font-size: 0.85rem; }
+  .controls { display: grid; gap: 8px; align-content: start; }
+  .controls label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .controls select, .controls input[type=text] { width: 120px; }
+  .name input, .facts input { background: transparent; border-color: transparent; padding-left: 4px; margin-left: -5px; }
+  .order:hover .name input, .order:hover .facts input, .name input:focus, .facts input:focus { background: #111827; border-color: #4b5563; }
+  input[type=checkbox] { width: 18px; height: 18px; }
+  button { background: transparent; color: #9ca3af; border: 1px solid #4b5563; border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 0.85rem; cursor: pointer; }
+  button:hover { color: #f3f4f6; }
+  @media (max-width: 700px) { body { padding: 14px; } .order { grid-template-columns: minmax(0, 1fr); } .side { margin-left: 0; } }
+"""
+
+# navigator.clipboard only works with HTTPS, but the UI runs on plain HTTP in the local network.
+_JS = """
+  document.querySelectorAll('form.order-form').forEach(function (form) {
+    form.addEventListener('change', function () { form.requestSubmit(); });
+  });
+  document.querySelectorAll('button.copy').forEach(function (button) {
+    button.addEventListener('click', function () {
+      var input = button.parentElement.querySelector('input');
+      input.select();
+      if (document.execCommand('copy')) { button.textContent = 'Kopiert'; setTimeout(function () { button.textContent = 'Kopieren'; }, 1500); }
+    });
+  });
+"""
+
+
+def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]]) -> str:
+    """Apply a change from the orders tab.
+
+    Parameters
+    ----------
+    store : OrderStore
+        Receives the change.
+    path : str
+        One of `POST_PATHS`.
+    params : mapping of str to sequence of str
+        Decoded form data with the order ID in ``order_id``.
+
+    Returns
+    -------
+    str
+        Local path to redirect to. It contains an error code from `ERROR_TEXTS`
+        if the change was rejected. In that case nothing has been stored.
+    """
+    form = {key: values[0] for key, values in params.items() if values}
+    order_id = form.get("order_id", "")
+    try:
+        if path == PATH_UPDATE:
+            store.update(order_id, parse_order_form(form))
+        else:
+            store.update(order_id, {"hidden": path == PATH_HIDE})
+    except InvalidOrderInput as error:
+        return f"/orders?error={error.field}#{quote(order_id, safe='')}"
+    except KeyError:
+        return f"/orders?error={ERROR_MISSING}"
+    except (OSError, ValueError) as error:
+        LOGGER.error("Cannot change order: %s", error)
+        return f"/orders?error={ERROR_STORAGE}"
+    if path == PATH_UPDATE:
+        return f"/orders#{quote(order_id, safe='')}"
+    return "/orders" if path == PATH_HIDE else "/orders?hidden=1"
+
+
+def count_open_orders(store: OrderStore) -> int | None:
+    """Count visible orders that are not printed yet.
+
+    Parameters
+    ----------
+    store : OrderStore
+        Source of the orders.
+
+    Returns
+    -------
+    int or None
+        None if the order file cannot be read, so that the history page still
+        works in that case.
+    """
+    try:
+        orders = store.load()
+    except (OSError, ValueError) as error:
+        LOGGER.error("Cannot count orders: %s", error)
+        return None
+    return sum(1 for order in orders if not order.get("hidden") and order.get("status") != STATUS_PRINTED)
+
+
+def render_navigation(active: str, open_orders: int | None) -> str:
+    """Render the main tabs.
+
+    Parameters
+    ----------
+    active : str
+        ``history`` or ``orders``.
+    open_orders : int or None
+        Number shown next to the orders tab. Zero and None are not shown.
+
+    Returns
+    -------
+    str
+        HTML of the tabs.
+    """
+    count = f" ({open_orders})" if open_orders else ""
+    tabs = (("history", "/", "Historie"), ("orders", "/orders", f"Aufträge{count}"))
+    links = "".join(f'<a class="tab{" active" if key == active else ""}" href="{path}">{label}</a>' for key, path, label in tabs)
+    return f'<nav class="tabs">{links}</nav>'
+
+
+def render_orders_page(orders: Sequence[Order], show_hidden: bool, error: str = "") -> str:
+    """Render the orders tab.
+
+    Parameters
+    ----------
+    orders : sequence of dict
+        All orders, including hidden ones.
+    show_hidden : bool
+        Show only the hidden orders, with a button to restore them.
+    error : str, optional
+        Code from `ERROR_TEXTS`. Unknown codes are ignored.
+
+    Returns
+    -------
+    str
+        Complete HTML document.
+    """
+    visible = [order for order in orders if not order.get("hidden")]
+    hidden = [order for order in orders if order.get("hidden")]
+    open_count = sum(1 for order in visible if order.get("status") != STATUS_PRINTED)
+    error_html = f'<div class="error" role="alert">{html.escape(ERROR_TEXTS[error])}</div>' if error in ERROR_TEXTS else ""
+    if show_hidden:
+        content = "".join(_render_hidden_order(order) for order in hidden) or '<div class="empty">Keine ausgeblendeten Aufträge.</div>'
+        side_link = '<a class="side" href="/orders">← Zurück zu den Aufträgen</a>'
+    else:
+        content = _render_groups(visible)
+        side_link = f'<a class="side" href="/orders?hidden=1">Ausgeblendete ({len(hidden)})</a>'
+    return f"""<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aufträge</title><style>{_CSS}</style></head><body><div class="wrap">
+  <div class="top"><h1>Aufträge</h1>{render_navigation("orders", open_count)}{side_link}</div>
+  {error_html}
+  {content}
+</div><script>{_JS}</script></body></html>"""
+
+
+def _render_groups(orders: Sequence[Order]) -> str:
+    """Render the visible orders by status, printed ones collapsed."""
+    if not orders:
+        return '<div class="empty">Noch keine Aufträge. Neue Anfragen aus dem Formular erscheinen nach etwa 10 Minuten.</div>'
+    parts = []
+    for status, label in STATUS_LABELS.items():
+        group = sorted((o for o in orders if o.get("status") == status), key=lambda o: o.get("submitted_at", ""), reverse=status == STATUS_PRINTED)
+        if group:
+            is_open = "" if status == STATUS_PRINTED else " open"
+            cards = "".join(_render_order(order) for order in group)
+            parts.append(f'<details class="group"{is_open}><summary>{label} ({len(group)})</summary>{cards}</details>')
+    return "".join(parts)
+
+
+def _render_order(order: Order) -> str:
+    """Render one editable order. Changes are saved as soon as a field is left."""
+    order_id = html.escape(order["id"], quote=True)
+    status = order.get("status", STATUS_OPEN)
+    price = order.get("price_eur")
+    price_text = "" if price is None else f"{price:.2f}".replace(".", ",")
+    options = "".join(f'<option value="{key}"{" selected" if key == status else ""}>{label}</option>' for key, label in STATUS_LABELS.items())
+    material = order.get("color_material")
+    material_html = f"<span>{html.escape(material)}</span>" if material else ""
+    return f"""
+  <div class="order {html.escape(status, quote=True)}" id="{order_id}">
+    <form class="order-form" id="form-{order_id}" method="post" action="{PATH_UPDATE}">
+      <input type="hidden" name="order_id" value="{order_id}">
+      <div class="name">
+        <input type="text" name="name" value="{html.escape(order["name"], quote=True)}" aria-label="Auftragsname" maxlength="40" autocomplete="off">
+        <button type="button" class="copy" title="Name für den Druck kopieren">Kopieren</button>
+      </div>
+      <div class="facts">
+        <input type="text" name="first_name" value="{html.escape(order.get("first_name", ""), quote=True)}" aria-label="Vorname" maxlength="40" autocomplete="off">
+        <strong>{int(order.get("quantity", 1))} Stück</strong>{material_html}
+        <span class="muted">{_format_time(order.get("submitted_at", ""))}</span>
+      </div>
+      {_render_model(order)}{_render_text("Anmerkung", order.get("note"))}
+    </form>
+    <div class="controls">
+      <label>Status <select name="status" form="form-{order_id}">{options}</select></label>
+      <label>Preis (€) <input type="text" name="price" form="form-{order_id}" value="{price_text}" inputmode="decimal" autocomplete="off"></label>
+      <label>Bezahlt <input type="checkbox" name="paid" form="form-{order_id}"{" checked" if order.get("paid") else ""}></label>
+      {_render_button(PATH_HIDE, order_id, "Ausblenden")}
+    </div>
+  </div>"""
+
+
+def _render_hidden_order(order: Order) -> str:
+    """Render a hidden order with a button to restore it."""
+    order_id = html.escape(order["id"], quote=True)
+    return f"""
+  <div class="order"><div><strong>{html.escape(order["name"])}</strong>
+    <div class="muted">{html.escape(order.get("first_name", ""))} · {_format_time(order.get("submitted_at", ""))}</div></div>
+    <div class="controls">{_render_button(PATH_RESTORE, order_id, "Wiederherstellen")}</div></div>"""
+
+
+def _render_button(path: str, escaped_order_id: str, label: str) -> str:
+    """Render a button that posts the order ID to a path."""
+    return f'<form method="post" action="{path}"><input type="hidden" name="order_id" value="{escaped_order_id}"><button type="submit">{label}</button></form>'
+
+
+def _render_model(order: Order) -> str:
+    """Render the model link or, without a link, the description."""
+    link = order.get("model_link") or ""
+    link_html = ""
+    if link:
+        host = _host_of_web_link(link)
+        shown = (
+            f'<a href="{html.escape(link, quote=True)}" target="_blank" rel="noopener noreferrer">Modell auf {html.escape(host)} öffnen</a>'
+            if host
+            else f"<b>Link:</b> {html.escape(link)}"
+        )
+        link_html = f'<div class="text">{shown}</div>'
+    return link_html + _render_text("Beschreibung", order.get("description"))
+
+
+def _render_text(label: str, text: str | None) -> str:
+    """Render a free text with clickable web links, or nothing if it is empty."""
+    if not text:
+        return ""
+    parts = []
+    for part in _URL_IN_TEXT.split(text):
+        escaped = html.escape(part, quote=True)
+        parts.append(f'<a href="{escaped}" target="_blank" rel="noopener noreferrer">{escaped}</a>' if _URL_IN_TEXT.fullmatch(part) else escaped)
+    return f'<div class="text"><b>{label}:</b> {"".join(parts)}</div>'
+
+
+def _host_of_web_link(link: str) -> str:
+    """Return the host of an http(s) link and an empty string for anything else."""
+    try:
+        parts = urlsplit(link)
+        host = parts.hostname or ""
+    except ValueError:
+        return ""
+    return host.removeprefix("www.") if parts.scheme in ("http", "https") else ""
+
+
+def _format_time(submitted_at: str) -> str:
+    """Convert a UTC time into local German notation."""
+    try:
+        return datetime.fromisoformat(submitted_at).astimezone().strftime("%d.%m.%Y %H:%M")
+    except ValueError:
+        return ""

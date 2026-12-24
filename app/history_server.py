@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import orders
+import orders_page
 
 JOBS_PATH = os.environ.get("JOBS_PATH", "/app/data/jobs.jsonl")
 SETTINGS_PATH = os.environ.get("SETTINGS_PATH", "/app/data/cost_settings.json")
@@ -19,6 +20,7 @@ PROJECTS_PATH = os.environ.get("PROJECTS_PATH", "/app/data/projects.json")
 HIDDEN_PATH = os.environ.get("HIDDEN_PATH", "/app/data/hidden_jobs.json")
 ORDERS_PATH = os.environ.get("ORDERS_PATH", "/app/data/orders.json")
 ORDERS_CSV_URL = os.environ.get("ORDERS_CSV_URL", "").strip()
+ORDER_STORE = orders.OrderStore(Path(ORDERS_PATH))
 SPOOLMAN_URL = os.environ.get("SPOOLMAN_URL", "http://spoolman:8000/api/v1").rstrip("/")
 DEFAULT_KWH_PRICE = float(os.environ.get("KWH_PRICE", "0.30"))
 DEFAULT_PRINTER_WATTS = float(os.environ.get("PRINTER_WATTS", "120"))
@@ -487,6 +489,20 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
+    def send_orders_page(self, qs):
+        """Answer with the orders tab. A damaged order file is shown as an error."""
+        error = qs.get("error", [""])[0]
+        try:
+            all_orders = ORDER_STORE.load()
+        except (OSError, ValueError) as load_error:
+            logging.getLogger(__name__).error("Cannot load orders: %s", load_error)
+            all_orders, error = [], orders_page.ERROR_STORAGE
+        page = orders_page.render_orders_page(all_orders, show_hidden="hidden" in qs, error=error)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(page.encode("utf-8"))
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         params = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
@@ -505,6 +521,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/reset":
             reset_all_history()
             redirect_to = "/"
+        elif self.path in orders_page.POST_PATHS:
+            redirect_to = orders_page.handle_post(ORDER_STORE, self.path, params)
         elif self.path == "/project":
             job_key = params.get("job_key", [""])[0]
             if job_key:
@@ -563,6 +581,10 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         view_mode = qs.get("view", ["flat"])[0]
         selected_project = qs.get("project", ["ALL"])[0]
+
+        if parsed.path == "/orders":
+            self.send_orders_page(qs)
+            return
 
         kwh_price, printer_watts = load_settings()
         all_rows = parse_jobs(kwh_price, printer_watts)
@@ -743,7 +765,10 @@ class Handler(BaseHTTPRequestHandler):
 {EXTRA_CSS}</style></head><body><div class="wrap">
   <datalist id="project-list">{datalist_html}</datalist>
   <div class="top">
-    <h1>Druckkosten-Historie</h1>
+    <div class="actions">
+      <h1>Druckkosten-Historie</h1>
+      {orders_page.render_navigation("history", orders_page.count_open_orders(ORDER_STORE))}
+    </div>
     <div class="actions">
       <form class="settings-form" method="post" action="/settings">
         <input type="hidden" name="redirect" value="{html.escape(current_url, quote=True)}">
@@ -801,5 +826,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    orders.start_import_thread(orders.OrderStore(Path(ORDERS_PATH)), ORDERS_CSV_URL)
+    orders.start_import_thread(ORDER_STORE, ORDERS_CSV_URL)
     HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

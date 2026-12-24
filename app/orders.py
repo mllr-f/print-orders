@@ -13,7 +13,7 @@ import re
 import threading
 import unicodedata
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,9 @@ LOGGER = logging.getLogger(__name__)
 Order = dict[str, Any]
 
 STATUS_OPEN = "open"
+STATUS_IN_PROGRESS = "in_progress"
+STATUS_PRINTED = "printed"
+STATUSES = (STATUS_OPEN, STATUS_IN_PROGRESS, STATUS_PRINTED)
 
 REQUIRED_COLUMNS = ("order_id", "submitted_at", "first_name", "model_link", "quantity")
 
@@ -33,12 +36,29 @@ MAX_CSV_SIZE = 2 * 1024 * 1024  # bytes
 MAX_TEXT_LENGTH = 2000  # characters per answer
 MAX_NAME_LENGTH = 40  # characters, keeps names short enough to type as a print name
 MAX_QUANTITY = 99  # pieces, same limit as in the form
+MAX_PRICE = 10_000  # EUR, catches typing errors
 
+_ORDER_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PRICE = re.compile(r"[0-9]{1,5}(?:[.,][0-9]{1,2})?")
 _MODEL_FILE_SUFFIX = re.compile(r"\.(?:gcode\.3mf|3mf|gcode|stl|step|stp|obj|zip)$", re.IGNORECASE)
 _PLATE_SUFFIX = re.compile(r"[ _-]+plate[ _-]?\d+$", re.IGNORECASE)
 _FORBIDDEN_NAME_CHARACTERS = re.compile(r'[<>:"/\\|?*\[\]\x00-\x1f\x7f]')
 _SLUG_AFTER_ID = re.compile(r"^\d+-(.+)$")
 _LOWERCASE_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
+
+
+class InvalidOrderInput(ValueError):
+    """A value entered in the web UI is not valid.
+
+    Parameters
+    ----------
+    field : str
+        Name of the order field that was rejected.
+    """
+
+    def __init__(self, field: str) -> None:
+        super().__init__(f"invalid value for {field}")
+        self.field = field
 
 
 class OrderStore:
@@ -112,6 +132,37 @@ class OrderStore:
                 self._write(orders)
             return added
 
+    def update(self, order_id: str, changes: Mapping[str, Any]) -> None:
+        """Change local fields of one order.
+
+        Parameters
+        ----------
+        order_id : str
+            ID of the order.
+        changes : mapping
+            New values, as returned by `parse_order_form`. A new name gets a
+            number if another order already has a matching one.
+
+        Raises
+        ------
+        KeyError
+            If there is no order with this ID.
+        ValueError
+            If the existing file is damaged.
+        OSError
+            If the file cannot be read or written.
+        """
+        with self._lock:
+            orders = self._read()
+            order = next((o for o in orders if o["id"] == order_id), None)
+            if order is None:
+                raise KeyError(order_id)
+            order.update(changes)
+            if "name" in changes:
+                used_keys = {name_match_key(o["name"]) for o in orders if o is not order}
+                order["name"] = _unique_name(changes["name"], used_keys)
+            self._write(orders)
+
     def _read(self) -> list[Order]:
         """Read the order file without locking."""
         if not self._path.exists():
@@ -172,6 +223,46 @@ def parse_orders_csv(text: str) -> list[Order]:
         except ValueError as error:
             LOGGER.warning("Skipped row %d of the order CSV: %s", reader.line_num, error)
     return requests
+
+
+def parse_order_form(form: Mapping[str, str]) -> Order:
+    """Validate the editable fields of an order from the web UI.
+
+    Parameters
+    ----------
+    form : mapping of str to str
+        Values of ``name``, ``first_name``, ``status``, ``price`` (EUR, comma or
+        point) and ``paid``. An empty price removes the price. ``paid`` is only
+        present if its box is checked, as usual in HTML forms.
+
+    Returns
+    -------
+    dict
+        Values for `OrderStore.update`, with the price as ``price_eur``.
+
+    Raises
+    ------
+    InvalidOrderInput
+        If a value is not valid.
+    """
+    name = _clean_name(form.get("name", ""))
+    if not name_match_key(name):
+        raise InvalidOrderInput("name")
+    first_name = " ".join(form.get("first_name", "").split())[:MAX_NAME_LENGTH]
+    if not first_name:
+        raise InvalidOrderInput("first_name")
+    status = form.get("status", "")
+    if status not in STATUSES:
+        raise InvalidOrderInput("status")
+    price_text = form.get("price", "").replace("€", "").strip()
+    price = None
+    if price_text:
+        if not _PRICE.fullmatch(price_text):
+            raise InvalidOrderInput("price")
+        price = float(price_text.replace(",", "."))
+        if price > MAX_PRICE:
+            raise InvalidOrderInput("price")
+    return {"name": name, "first_name": first_name, "status": status, "price_eur": price, "paid": "paid" in form}
 
 
 def name_match_key(name: str) -> str:
@@ -320,8 +411,8 @@ def _parse_row(row: dict[str, str | None]) -> Order:
         return (row.get(column) or "").strip()[:MAX_TEXT_LENGTH]
 
     order_id = text("order_id")
-    if not order_id:
-        raise ValueError("order_id is empty")
+    if not _ORDER_ID.fullmatch(order_id):
+        raise ValueError("invalid order_id")
     try:
         submitted_at = datetime.fromisoformat(text("submitted_at"))
     except ValueError as error:
