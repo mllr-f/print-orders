@@ -87,8 +87,15 @@ class RenderTest(unittest.TestCase):
     def test_printed_group_is_closed_and_shows_unpaid(self) -> None:
         printed = [{**orders._new_order(_request(n), set()), "status": "printed", "paid": n == 1} for n in (1, 2, 3)]
         page = orders_page.render_orders_page(printed, show_hidden=False)
-        self.assertIn('data-status="printed"><summary>Gedruckt (3) <span class="muted">· 2 nicht bezahlt', page)
+        self.assertIn('data-key="group:printed"><summary>Gedruckt (3) <span class="muted">· 2 nicht bezahlt', page)
         self.assertEqual(page.count('class="order printed paid"'), 1)
+
+    def test_closed_order_shows_the_short_facts(self) -> None:
+        order = {**orders._new_order(_request(1, color_material="red, PLA", quantity=3), set()), "price_eur": 2.5, "parts_to_order": True, "paid": True}
+        page = orders_page.render_orders_page([order], show_hidden=False)
+        summary = page.split('data-key="order:order-1">')[1].split("</summary>")[0]
+        for text in ("Order 1", "Alex · 3 Stück · red, PLA", "2,50 €", "noch bestellen", "bezahlt"):
+            self.assertIn(text, summary)
 
     def test_empty_error_and_unknown_error(self) -> None:
         self.assertIn("Noch keine Aufträge", self._page())
@@ -159,6 +166,26 @@ class HttpTest(HttpServerTestCase):
         self.assertEqual(self.store.add_new([_request(1)]), 0)
         self.post("/orders/restore", order_id="order-1")
         self.assertIn("Order 1", self.get("/orders"))
+
+    def test_delete_keeps_only_the_id_of_imported_orders(self) -> None:
+        manual_id = self.store.create({key: value for key, value in _request(3).items() if key not in ("id", "submitted_at")})
+        for order_id in ("order-1", manual_id):
+            self.post("/orders/hide", order_id=order_id)
+            url, page = self.post("/orders/delete", order_id=order_id)
+            self.assertEqual(url, "/orders?hidden=1")
+            self.assertNotIn(order_id, page)
+        self.assertEqual([order["id"] for order in self.store.load()], ["order-2"])
+        content = self.path.read_text(encoding="utf-8")
+        self.assertNotIn(manual_id, content)
+        self.assertEqual(content.count("Alex"), 1)
+        self.assertEqual(self.store.add_new([_request(1)]), 0)
+        self.assertEqual([order["id"] for order in self.store.load()], ["order-2"])
+        self.assertIn("gibt es nicht mehr", self.post("/orders/restore", order_id="order-1")[1])
+
+    def test_visible_order_cannot_be_deleted(self) -> None:
+        before = self.path.read_bytes()
+        self.assertIn("error=missing", self.post("/orders/delete", order_id="order-1")[0])
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_idle_connection_does_not_block_others(self) -> None:
         with socket.create_connection(self.address, timeout=5):

@@ -131,8 +131,9 @@ the model link, otherwise `Auftrag <first name>`.
 In the tab, changes are saved as soon as you leave a field. Parts that are not
 printed, such as screws, can be added there too. "Neuer Auftrag" adds an order
 without the form, and "Bearbeiten" changes its details, for example the link. Use the button
-"Kopieren" to give the print the same name as the order. Hidden orders stay in the
-file, so they are not imported again.
+"Kopieren" to give the print the same name as the order. Hidden orders can be
+restored or deleted. Deleting removes everything except the ID, which is needed so
+that the order is not imported again. The answer in Google Forms is not deleted.
 
 **Updating the form:** replace the code in the same Apps Script project with the
 new version of the file and run `updateForm`. The links stay the same.

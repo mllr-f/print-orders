@@ -4,7 +4,7 @@ import html
 import logging
 from collections.abc import Mapping, Sequence
 
-from orders import MAX_NAME_LENGTH, MAX_QUANTITY, MAX_TEXT_LENGTH, InvalidOrderInput, Order, OrderStore, parse_order_details
+from orders import MAX_NAME_LENGTH, MAX_PARTS_LENGTH, MAX_QUANTITY, MAX_TEXT_LENGTH, InvalidOrderInput, Order, OrderStore, parse_order_details
 from orders_page import ERROR_MISSING, ERROR_STORAGE, PATH_EDIT, PATH_NEW, render_document, render_error
 
 LOGGER = logging.getLogger(__name__)
@@ -124,6 +124,9 @@ def _render_form(path: str, values: Mapping[str, object], orders: Sequence[Order
       <input type="text" name="color_material" value="{value("color_material")}" maxlength="{MAX_TEXT_LENGTH}" autocomplete="off"></label>
     <label>Anmerkung
       <textarea name="note" maxlength="{MAX_TEXT_LENGTH}">{value("note")}</textarea></label>
+    <label>Zusatzteile, die nicht gedruckt werden
+      <input type="text" name="extra_parts" value="{value("extra_parts")}" maxlength="{MAX_PARTS_LENGTH}" placeholder="z. B. Lampenkit oder Schrauben" autocomplete="off"></label>
+    <label class="check"><input type="checkbox" name="parts_to_order"{" checked" if values.get("parts_to_order") else ""}> Zusatzteile noch bestellen</label>
     <div><button type="submit" class="primary">{"Anlegen" if path == PATH_NEW else "Speichern"}</button></div>
   </form>"""
     return render_document(title, body, _JS)

@@ -30,6 +30,8 @@ STATUS_IN_PROGRESS = "in_progress"
 STATUS_PRINTED = "printed"
 STATUSES = (STATUS_OPEN, STATUS_IN_PROGRESS, STATUS_PRINTED)
 
+MANUAL_ID_PREFIX = "manual-"
+
 REQUIRED_COLUMNS = ("order_id", "submitted_at", "first_name", "model_link", "quantity")
 
 POLL_INTERVAL = 300  # s, Google caches the published CSV for the same time
@@ -83,7 +85,7 @@ class OrderStore:
         self._lock = threading.Lock()
 
     def load(self) -> list[Order]:
-        """Return all orders, oldest import first.
+        """Return all orders except deleted ones, oldest import first.
 
         Returns
         -------
@@ -97,7 +99,7 @@ class OrderStore:
             is left untouched so that it can be repaired.
         """
         with self._lock:
-            return self._read()
+            return [order for order in self._read() if not order.get("deleted")]
 
     def add_new(self, requests: Iterable[Order]) -> int:
         """Append the requests whose ID is not stored yet.
@@ -125,7 +127,7 @@ class OrderStore:
         with self._lock:
             orders = self._read()
             known_ids = {order["id"] for order in orders}
-            used_keys = {name_match_key(order["name"]) for order in orders}
+            used_keys = {name_match_key(order["name"]) for order in orders if not order.get("deleted")}
             added = 0
             for request in requests:
                 if request["id"] in known_ids:
@@ -160,7 +162,7 @@ class OrderStore:
         OSError
             If the file cannot be read or written.
         """
-        order_id = f"manual-{secrets.token_hex(8)}"
+        order_id = f"{MANUAL_ID_PREFIX}{secrets.token_hex(8)}"
         submitted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.add_new([{"id": order_id, "submitted_at": submitted_at, **details}])
         return order_id
@@ -206,13 +208,43 @@ class OrderStore:
         """
         with self._lock:
             orders = self._read()
-            order = next((o for o in orders if o["id"] == order_id), None)
-            if order is None:
-                raise KeyError(order_id)
+            order = _find_order(orders, order_id)
             order.update(changes)
             if "name" in changes:
-                used_keys = {name_match_key(o["name"]) for o in orders if o is not order}
+                used_keys = {name_match_key(o["name"]) for o in orders if o is not order and not o.get("deleted")}
                 order["name"] = _unique_name(changes["name"], used_keys)
+            self._write(orders)
+
+    def delete(self, order_id: str) -> None:
+        """Delete a hidden order for good.
+
+        The ID of an imported order is kept without any other data. Otherwise the
+        next import would add the order again, because it is still in the CSV.
+
+        Parameters
+        ----------
+        order_id : str
+            ID of the order.
+
+        Raises
+        ------
+        KeyError
+            If there is no hidden order with this ID.
+        ValueError
+            If the existing file is damaged.
+        OSError
+            If the file cannot be read or written.
+        """
+        with self._lock:
+            orders = self._read()
+            order = _find_order(orders, order_id)
+            if not order.get("hidden"):
+                raise KeyError(order_id)
+            position = orders.index(order)
+            if order_id.startswith(MANUAL_ID_PREFIX):
+                del orders[position]
+            else:
+                orders[position] = {"id": order_id, "name": "", "deleted": True}
             self._write(orders)
 
     def _read(self) -> list[Order]:
@@ -320,8 +352,7 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
         "status": status,
         "price_eur": price,
         "paid": "paid" in form,
-        "extra_parts": " ".join(form.get("extra_parts", "").split())[:MAX_PARTS_LENGTH],
-        "parts_to_order": "parts_to_order" in form,
+        **_parse_parts(form),
     }
 
 
@@ -332,8 +363,8 @@ def parse_order_details(form: Mapping[str, str]) -> Order:
     ----------
     form : mapping of str to str
         Values of ``name``, ``first_name``, ``model_link``, ``description``,
-        ``color_material``, ``quantity`` (pieces) and ``note``. Only
-        ``first_name`` and ``quantity`` are required.
+        ``color_material``, ``quantity`` (pieces), ``note``, ``extra_parts`` and
+        ``parts_to_order``. Only ``first_name`` and ``quantity`` are required.
 
     Returns
     -------
@@ -367,6 +398,7 @@ def parse_order_details(form: Mapping[str, str]) -> Order:
         "color_material": text("color_material"),
         "quantity": quantity,
         "note": text("note"),
+        **_parse_parts(form),
     }
 
 
@@ -586,6 +618,22 @@ def _parse_first_name(form: Mapping[str, str]) -> str:
     return first_name
 
 
+def _parse_parts(form: Mapping[str, str]) -> Order:
+    """Return the parts that are not printed and whether they must be ordered."""
+    return {
+        "extra_parts": " ".join(form.get("extra_parts", "").split())[:MAX_PARTS_LENGTH],
+        "parts_to_order": "parts_to_order" in form,
+    }
+
+
+def _find_order(orders: Iterable[Order], order_id: str) -> Order:
+    """Return the order with this ID or raise KeyError. Deleted ones do not count."""
+    for order in orders:
+        if order["id"] == order_id and not order.get("deleted"):
+            return order
+    raise KeyError(order_id)
+
+
 def _parse_quantity(text: str) -> int | None:
     """Return the number of pieces, or None if it is not valid."""
     if not re.fullmatch(r"[0-9]{1,2}", text) or not 1 <= int(text) <= MAX_QUANTITY:
@@ -609,8 +657,8 @@ def _new_order(request: Order, used_keys: set[str]) -> Order:
         "status": STATUS_OPEN,
         "price_eur": None,
         "paid": False,
-        "extra_parts": "",
-        "parts_to_order": False,
+        "extra_parts": request.get("extra_parts", ""),
+        "parts_to_order": request.get("parts_to_order", False),
         "hidden": False,
         "prints": [],
     }

@@ -20,7 +20,8 @@ PATH_EDIT = "/orders/edit"
 PATH_UPDATE = "/orders/update"
 PATH_HIDE = "/orders/hide"
 PATH_RESTORE = "/orders/restore"
-POST_PATHS = (PATH_UPDATE, PATH_HIDE, PATH_RESTORE)
+PATH_DELETE = "/orders/delete"
+POST_PATHS = (PATH_UPDATE, PATH_HIDE, PATH_RESTORE, PATH_DELETE)
 
 ERROR_STORAGE = "storage"
 ERROR_MISSING = "missing"
@@ -57,8 +58,21 @@ _CSS = """
   .empty { background: #1f2937; border: 1px solid #374151; border-radius: 10px; padding: 20px; }
   details.group { margin-bottom: 18px; }
   details.group > summary { cursor: pointer; font-weight: 700; padding: 6px 0 10px; }
-  .order { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 8px 22px; background: #1f2937; border: 1px solid #374151;
-    border-left: 5px solid #6b7280; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
+  .order { background: #1f2937; border: 1px solid #374151; border-left: 5px solid #6b7280; border-radius: 10px; margin-bottom: 7px; }
+  .order > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 4px 14px; padding: 9px 14px; }
+  .order > summary::-webkit-details-marker { display: none; }
+  .order > summary::before { content: '\\25B8'; color: #c3c9d3; width: 10px; }
+  .order[open] > summary::before { content: '\\25BE'; }
+  .order[open] > summary > * { display: none; }
+  .order[open] > summary::after { content: 'Zuklappen'; color: #c3c9d3; font-size: 0.85rem; }
+  .order > summary strong { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .short { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c3c9d3; font-size: 0.88rem; }
+  .badge { flex: none; border-radius: 999px; padding: 2px 9px; font-size: 0.78rem; font-weight: 600; background: rgba(0, 0, 0, .28); }
+  .badge.to-order { background: #7c2d12; color: #fed7aa; }
+  .body { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 8px 22px; padding: 4px 16px 14px; }
+  .hidden-order { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 14px; }
+  .hidden-order > div { flex: 1; min-width: 180px; }
+  .danger { border-color: #b91c1c; color: #fca5a5 !important; }
   .order.open { background: #33232b; border-color: #5b343c; border-left-color: #f87171; }
   .order.in_progress { background: #33301f; border-color: #5c5327; border-left-color: #facc15; }
   .order.printed { background: #24473a; border-color: #3a6f58; border-left-color: #6ee7b7; }
@@ -85,13 +99,16 @@ _CSS = """
   .buttons { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.88rem; }
   .details { display: grid; gap: 14px; max-width: 640px; background: #1f2937; border: 1px solid #374151; border-radius: 10px; padding: 18px; }
   .details label { display: grid; gap: 5px; font-size: 0.9rem; color: #c3c9d3; }
+  .details label.check { display: flex; align-items: center; gap: 8px; }
+  .details label.check input { width: 18px; }
   .details .row { display: grid; grid-template-columns: 1fr 110px; gap: 14px; }
   .details input, .details textarea { width: 100%; background: #111827; color: #f3f4f6; border: 1px solid #4b5563; border-radius: 6px; padding: 7px 9px; font: inherit; }
   .details textarea { min-height: 74px; resize: vertical; }
   .order .muted, .order .text b, .order .parts, .order label, .order button { color: #c3c9d3; }
   .order input { color: #f3f4f6; }
   .order input::placeholder { color: #a3abb8; }
-  @media (max-width: 700px) { body { padding: 14px; } .order { grid-template-columns: minmax(0, 1fr); } .side { margin-left: 0; } }
+  @media (max-width: 700px) { body { padding: 14px; } .body { grid-template-columns: minmax(0, 1fr); } .side { margin-left: 0; }
+    .order > summary { flex-wrap: wrap; } .order > summary strong { max-width: 85%; } .short { flex-basis: 100%; order: 1; padding-left: 24px; } }
 """
 
 # Status, price and payment are linked to their form by the "form" attribute only.
@@ -105,12 +122,15 @@ _JS = """
     sessionStorage.setItem(scrollKey, window.scrollY);
     form.requestSubmit();
   });
-  // Saving reloads the page, so opened groups and the position are kept for this browser tab.
-  document.querySelectorAll('details.group').forEach(function (group) {
-    var key = 'orders:group:' + group.dataset.status;
+  // Saving reloads the page, so opened parts and the position are kept for this browser tab.
+  document.querySelectorAll('details[data-key]').forEach(function (part) {
+    var key = 'orders:' + part.dataset.key;
     var stored = sessionStorage.getItem(key);
-    if (stored !== null) { group.open = stored === 'open'; }
-    group.addEventListener('toggle', function () { sessionStorage.setItem(key, group.open ? 'open' : 'closed'); });
+    if (stored !== null) { part.open = stored === 'open'; }
+    part.addEventListener('toggle', function () { sessionStorage.setItem(key, part.open ? 'open' : 'closed'); });
+  });
+  document.querySelectorAll('form[data-confirm]').forEach(function (form) {
+    form.addEventListener('submit', function (event) { if (!confirm(form.dataset.confirm)) { event.preventDefault(); } });
   });
   if (sessionStorage.getItem(scrollKey) !== null) {
     window.scrollTo(0, Number(sessionStorage.getItem(scrollKey)));
@@ -149,6 +169,8 @@ def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]
     try:
         if path == PATH_UPDATE:
             store.update(order_id, parse_order_form(form))
+        elif path == PATH_DELETE:
+            store.delete(order_id)
         else:
             store.update(order_id, {"hidden": path == PATH_HIDE})
     except InvalidOrderInput as error:
@@ -158,7 +180,7 @@ def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]
     except (OSError, ValueError) as error:
         LOGGER.error("Cannot change order: %s", error)
         return f"/orders?error={ERROR_STORAGE}"
-    return "/orders?hidden=1" if path == PATH_RESTORE else "/orders"
+    return "/orders?hidden=1" if path in (PATH_RESTORE, PATH_DELETE) else "/orders"
 
 
 def count_open_orders(store: OrderStore) -> int | None:
@@ -286,12 +308,15 @@ def _render_groups(orders: Sequence[Order]) -> str:
             cards = "".join(_render_order(order) for order in group)
             unpaid = sum(1 for order in group if not order.get("paid")) if status == STATUS_PRINTED else 0
             unpaid_html = f' <span class="muted">· {unpaid} nicht bezahlt</span>' if unpaid else ""
-            parts.append(f'<details class="group" data-status="{status}"{is_open}><summary>{label} ({len(group)}){unpaid_html}</summary>{cards}</details>')
+            parts.append(f'<details class="group" data-key="group:{status}"{is_open}><summary>{label} ({len(group)}){unpaid_html}</summary>{cards}</details>')
     return "".join(parts)
 
 
 def _render_order(order: Order) -> str:
-    """Render one editable order. Changes are saved as soon as a field is left."""
+    """Render one order: a short line that opens the editable details.
+
+    Changes are saved as soon as a field is left.
+    """
     order_id = html.escape(order["id"], quote=True)
     status = order.get("status", STATUS_OPEN)
     price = order.get("price_eur")
@@ -300,7 +325,8 @@ def _render_order(order: Order) -> str:
     material = order.get("color_material")
     material_html = f"<span>{html.escape(material)}</span>" if material else ""
     return f"""
-  <div class="order {html.escape(status, quote=True)}{" paid" if order.get("paid") else ""}" id="{order_id}">
+  <details class="order {html.escape(status, quote=True)}{" paid" if order.get("paid") else ""}" id="{order_id}" data-key="order:{order_id}">
+    {_render_summary(order)}<div class="body">
     <form class="order-form" id="form-{order_id}" method="post" action="{PATH_UPDATE}">
       <input type="hidden" name="order_id" value="{order_id}">
       <div class="name">
@@ -323,22 +349,42 @@ def _render_order(order: Order) -> str:
       <label>Preis (€) <input type="text" name="price" form="form-{order_id}" value="{price_text}" inputmode="decimal" autocomplete="off"></label>
       <label>Bezahlt <input type="checkbox" name="paid" form="form-{order_id}"{" checked" if order.get("paid") else ""}></label>
       <div class="buttons">{_render_button(PATH_HIDE, order_id, "Ausblenden")}<a href="{PATH_EDIT}?id={quote(order["id"], safe="")}">Bearbeiten</a></div>
-    </div>
-  </div>"""
+    </div></div>
+  </details>"""
+
+
+def _render_summary(order: Order) -> str:
+    """Render the line that is visible while an order is closed."""
+    facts = [order.get("first_name", ""), f"{int(order.get('quantity', 1))} Stück", order.get("color_material", "")]
+    short = html.escape(" · ".join(fact for fact in facts if fact), quote=True)
+    badges = []
+    if order.get("parts_to_order"):
+        badges.append('<span class="badge to-order">noch bestellen</span>')
+    if order.get("price_eur") is not None:
+        badges.append(f'<span class="badge">{order["price_eur"]:.2f} €</span>'.replace(".", ","))
+    if order.get("paid"):
+        badges.append('<span class="badge">bezahlt</span>')
+    return f'<summary><strong>{html.escape(order["name"])}</strong><span class="short" title="{short}">{short}</span>{"".join(badges)}</summary>'
 
 
 def _render_hidden_order(order: Order) -> str:
-    """Render a hidden order with a button to restore it."""
+    """Render a hidden order with buttons to restore or delete it."""
     order_id = html.escape(order["id"], quote=True)
     return f"""
-  <div class="order"><div><strong>{html.escape(order["name"])}</strong>
+  <div class="order hidden-order"><div><strong>{html.escape(order["name"])}</strong>
     <div class="muted">{html.escape(order.get("first_name", ""))} · {_format_time(order.get("submitted_at", ""))}</div></div>
-    <div class="controls">{_render_button(PATH_RESTORE, order_id, "Wiederherstellen")}</div></div>"""
+    {_render_button(PATH_RESTORE, order_id, "Wiederherstellen")}
+    {_render_button(PATH_DELETE, order_id, "Löschen", f'Auftrag „{order["name"]}“ endgültig löschen? Das lässt sich nicht rückgängig machen.')}</div>"""
 
 
-def _render_button(path: str, escaped_order_id: str, label: str) -> str:
-    """Render a button that posts the order ID to a path."""
-    return f'<form method="post" action="{path}"><input type="hidden" name="order_id" value="{escaped_order_id}"><button type="submit">{label}</button></form>'
+def _render_button(path: str, escaped_order_id: str, label: str, question: str = "") -> str:
+    """Render a button that posts the order ID to a path, after a question if given."""
+    confirm = f' data-confirm="{html.escape(question, quote=True)}"' if question else ""
+    danger = ' class="danger"' if question else ""
+    return (
+        f'<form method="post" action="{path}"{confirm}><input type="hidden" name="order_id" value="{escaped_order_id}">'
+        f'<button type="submit"{danger}>{label}</button></form>'
+    )
 
 
 def _render_model(order: Order) -> str:

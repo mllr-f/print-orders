@@ -18,13 +18,14 @@ class OrderFormTest(test_orders_page.HttpServerTestCase):
 
     def test_create_order(self) -> None:
         self.assertIn('<option value="Alex">', self.get("/orders/new"))
-        url, page = self.post("/orders/new", **{**DETAILS, "description": "First line\r\nSecond line", "color_material": "red, PLA", "note": "soon"})
+        url, page = self.post("/orders/new", **{**DETAILS, "description": "First line\r\nSecond line", "color_material": "red, PLA", "note": "soon", "extra_parts": "4 screws", "parts_to_order": "on"})
         self.assertEqual(url, "/orders")
         self.assertIn("Lamp", page)
         order = self.store.load()[-1]
         self.assertRegex(order["id"], r"^manual-[0-9a-f]{16}$")
         self.assertEqual((order["name"], order["first_name"], order["quantity"], order["status"]), ("Lamp", "Kim", 2, "open"))
         self.assertEqual((order["description"], order["color_material"], order["note"]), ("First line\nSecond line", "red, PLA", "soon"))
+        self.assertEqual((order["extra_parts"], order["parts_to_order"]), ("4 screws", True))
         self.assertEqual(set(order), set(self.store.load()[0]))
 
     def test_name_is_optional_and_unique(self) -> None:
@@ -48,7 +49,8 @@ class OrderFormTest(test_orders_page.HttpServerTestCase):
         self.store.update("order-1", {"status": "printed", "price_eur": 2.5, "paid": True, "extra_parts": "screws"})
         page = self.get("/orders/edit?id=order-1")
         self.assertIn('name="name" value="Order 1"', page)
-        self.post("/orders/edit", order_id="order-1", **{**DETAILS, "name": "Order 1", "model_link": "https://example.org/a"})
+        self.assertIn('name="extra_parts" value="screws"', page)
+        self.post("/orders/edit", order_id="order-1", **{**DETAILS, "name": "Order 1", "model_link": "https://example.org/a", "extra_parts": "screws"})
         order = self.store.load()[0]
         self.assertEqual((order["name"], order["model_link"], order["quantity"]), ("Order 1", "https://example.org/a", 2))
         self.assertEqual((order["status"], order["price_eur"], order["paid"], order["extra_parts"]), ("printed", 2.5, True, "screws"))
