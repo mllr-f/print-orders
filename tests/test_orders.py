@@ -47,6 +47,12 @@ class ParseTest(unittest.TestCase):
             self.assertEqual([r["id"] for r in orders.parse_orders_csv(text)], ["order-1"])
         self.assertEqual(len(logs.output), 6)
 
+    def test_request_without_link(self) -> None:
+        text = _csv('order-1,2026-12-24T12:00:00Z,Alex,,"Halter, 5 cm",1',
+                    header="order_id,submitted_at,first_name,model_link,description,quantity")
+        request = orders.parse_orders_csv(text)[0]
+        self.assertEqual((request["model_link"], request["description"]), ("", "Halter, 5 cm"))
+
     def test_formula_guard_is_removed(self) -> None:
         text = _csv('order-1,2026-12-24T12:00:00Z,Alex,,https://example.org/a,,1," =1+1"')
         self.assertEqual(orders.parse_orders_csv(text)[0]["note"], "=1+1")
@@ -99,9 +105,10 @@ class StoreTest(unittest.TestCase):
                   f"order-2,2026-12-24T12:00:00Z,Kim,,{DRAGON_LINK},,1,",
                   f"order-3,2026-12-24T12:00:00Z,Kim,cute_dragon,{DRAGON_LINK},,1,",
                   "order-4,2026-12-24T12:00:00Z,Kim,???,https://www.thingiverse.com/thing:1,,1,",
-                  "order-5,2026-12-24T12:00:00Z,Kim,,https://www.thingiverse.com/thing:2,,1,")
+                  "order-5,2026-12-24T12:00:00Z,Kim,,https://www.thingiverse.com/thing:2,,1,",
+                  "order-6,2026-12-24T12:00:00Z,Alex,,,,1,")
         names = [order["name"] for order in self.store.load()]
-        self.assertEqual(names, ["Mein Drache", "Cute Dragon", "cute_dragon 2", "Auftrag Kim", "Auftrag Kim 2"])
+        self.assertEqual(names, ["Mein Drache", "Cute Dragon", "cute_dragon 2", "Auftrag Kim", "Auftrag Kim 2", "Auftrag Alex"])
 
     def test_long_names_stay_short_and_unique(self) -> None:
         long_name = "Very long name of a model with many extra words"

@@ -19,7 +19,14 @@ const CONFIRMATION_MESSAGE = 'Danke, deine Anfrage ist angekommen!';
 const EXPORT_TITLE = 'Druckaufträge Export (CSV)';
 const EXPORT_SHEET_NAME = 'orders';
 
-/** Set `exported` to false to keep a field out of the published CSV. */
+/**
+ * Questions and page breaks in the order in which they appear in the form.
+ * Set `exported` to false to keep an answer out of the published CSV.
+ *
+ * The answer to `has_link` decides whether the page with the link or the page
+ * with the description follows. Google Forms cannot require "one of two fields"
+ * on a single page. See connectPages_().
+ */
 const FIELDS = [
   { key: 'first_name', title: 'Vorname', required: true, exported: true },
   {
@@ -30,6 +37,8 @@ const FIELDS = [
     exported: true,
     validation: 'name',
   },
+  { key: 'has_link', type: 'choice', title: 'Hast du einen Link zum Modell?', required: true, exported: false },
+  { key: 'link_page', type: 'page', title: 'Dein Modell', exported: false },
   {
     key: 'model_link',
     title: 'Link zum Modell',
@@ -38,17 +47,29 @@ const FIELDS = [
     exported: true,
     validation: 'url',
   },
+  { key: 'description_page', type: 'page', title: 'Deine Idee', exported: false },
+  {
+    key: 'description',
+    type: 'paragraph',
+    title: 'Was soll ich für dich bauen?',
+    help: 'Wofür ist es, wie groß ungefähr, worauf kommt es an? Fotos oder Skizzen gern als Freigabe-Link.',
+    required: true,
+    exported: true,
+  },
+  { key: 'details_page', type: 'page', title: 'Details zum Druck', exported: false },
   { key: 'color_material', title: 'Farbe / Material', help: 'Zum Beispiel: schwarz, PLA', required: false, exported: true },
   { key: 'quantity', title: 'Anzahl', help: '1 bis 99', required: true, exported: true, validation: 'quantity' },
   {
     key: 'note',
+    type: 'paragraph',
     title: 'Anmerkung',
     help: 'Zum Beispiel Größe, Wunschtermin oder welche Teile des Modells.',
     required: false,
     exported: true,
-    multiline: true,
   },
 ];
+const ANSWER_HAS_LINK = 'Ja';
+const ANSWER_NO_LINK = 'Nein, ich beschreibe es';
 
 const PROPERTY_FORM_ID = 'FORM_ID';
 const PROPERTY_EXPORT_ID = 'EXPORT_SPREADSHEET_ID';
@@ -78,6 +99,7 @@ function createOrderForm() {
   FIELDS.forEach((field) => {
     itemIds[field.key] = addField_(form, field).getId();
   });
+  connectPages_(form, itemIds);
   form.setPublished(true);
 
   const spreadsheet = SpreadsheetApp.create(EXPORT_TITLE);
@@ -95,8 +117,9 @@ function createOrderForm() {
 }
 
 /**
- * Adds fields that are in FIELDS but not yet in the existing form.
- * Links, answers and existing questions stay as they are, so it can be run again.
+ * Adds fields that are in FIELDS but not yet in the existing form and restores
+ * the order of FIELDS. Links, answers and the texts of existing questions stay as
+ * they are. It can be run again at any time, also after a failed run.
  */
 function updateForm() {
   const properties = PropertiesService.getScriptProperties();
@@ -106,17 +129,18 @@ function updateForm() {
   }
   const form = FormApp.openById(formId);
   const itemIds = JSON.parse(properties.getProperty(PROPERTY_ITEM_IDS));
-  FIELDS.forEach((field, position) => {
-    if (itemIds[field.key]) {
+  FIELDS.forEach((field) => {
+    if (itemIds[field.key] && form.getItemById(itemIds[field.key])) {
       return;
     }
     const item = findUnregisteredItem_(form, field, itemIds) || addField_(form, field);
-    // Saved before the move, so a failed move does not add the field twice.
+    // Saved after each field, so a failed run does not add a field twice.
     itemIds[field.key] = item.getId();
     properties.setProperty(PROPERTY_ITEM_IDS, JSON.stringify(itemIds));
-    form.moveItem(item.getIndex(), position);
     console.log('Added field: ' + field.title);
   });
+  arrangeFields_(form, itemIds);
+  connectPages_(form, itemIds);
   updateExport();
 }
 
@@ -167,9 +191,40 @@ function findUnregisteredItem_(form, field, itemIds) {
   return form.getItems().find((item) => item.getTitle() === field.title && !registeredIds.includes(item.getId()));
 }
 
-/** Adds one question to the form and returns the created item. */
+/** Moves every field to its position in FIELDS. */
+function arrangeFields_(form, itemIds) {
+  FIELDS.forEach((field, position) => {
+    const index = form.getItemById(itemIds[field.key]).getIndex();
+    if (index !== position) {
+      form.moveItem(index, position);
+    }
+  });
+}
+
+/** Leads respondents to the link page or to the description page, then to the details. */
+function connectPages_(form, itemIds) {
+  const linkPage = form.getItemById(itemIds.link_page).asPageBreakItem();
+  const descriptionPage = form.getItemById(itemIds.description_page).asPageBreakItem();
+  const detailsPage = form.getItemById(itemIds.details_page).asPageBreakItem();
+  const hasLink = form.getItemById(itemIds.has_link).asMultipleChoiceItem();
+  hasLink.setChoices([
+    hasLink.createChoice(ANSWER_HAS_LINK, linkPage),
+    hasLink.createChoice(ANSWER_NO_LINK, descriptionPage),
+  ]);
+  // Applies to the page before this break: after the link, skip the description.
+  descriptionPage.setGoToPage(detailsPage);
+}
+
+/** Adds one question or page break to the form and returns the created item. */
 function addField_(form, field) {
-  const item = field.multiline ? form.addParagraphTextItem() : form.addTextItem();
+  if (field.type === 'page') {
+    return form.addPageBreakItem().setTitle(field.title);
+  }
+  if (field.type === 'choice') {
+    // connectPages_() sets the choices as soon as all pages exist.
+    return form.addMultipleChoiceItem().setTitle(field.title).setRequired(field.required);
+  }
+  const item = field.type === 'paragraph' ? form.addParagraphTextItem() : form.addTextItem();
   item.setTitle(field.title).setRequired(field.required);
   if (field.help) {
     item.setHelpText(field.help);

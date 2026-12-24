@@ -150,8 +150,9 @@ def parse_orders_csv(text: str) -> list[Order]:
     -------
     list of dict
         Requests with the keys ``id``, ``submitted_at`` (ISO 8601, UTC),
-        ``requested_name``, ``first_name``, ``model_link``, ``color_material``,
-        ``quantity`` (pieces) and ``note``.
+        ``requested_name``, ``first_name``, ``model_link``, ``description``,
+        ``color_material``, ``quantity`` (pieces) and ``note``. ``model_link`` is
+        empty if the model still has to be designed from the description.
 
     Raises
     ------
@@ -336,6 +337,7 @@ def _parse_row(row: dict[str, str | None]) -> Order:
         "requested_name": text("order_name"),
         "first_name": text("first_name"),
         "model_link": text("model_link"),
+        "description": text("description"),
         "color_material": text("color_material"),
         "quantity": int(quantity),
         "note": text("note"),

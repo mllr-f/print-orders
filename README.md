@@ -102,6 +102,9 @@ folder. To go back before that, run `docker compose down` in `print-orders` and
 `google/create_order_form.gs` creates the Google Form and a separate spreadsheet
 with only the columns print-orders needs. This step is optional.
 
+The form first asks whether there is a link to a model. With a link, the link is
+required. Without one, a description of the idea is required instead.
+
 1. Open <https://script.google.com> with a private Google account and create a
    new project. Work or university accounts may limit forms to their own members.
 2. Replace the content of the editor with `google/create_order_form.gs` and save.
