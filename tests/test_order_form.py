@@ -46,10 +46,11 @@ class OrderFormTest(test_orders_page.HttpServerTestCase):
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_edit_keeps_local_state(self) -> None:
-        self.store.update("order-1", {"status": "printed", "price_eur": 2.5, "paid": True, "extra_parts": "screws"})
+        self.store.update("order-1", {"status": "printed", "price_eur": 2.5, "paid": True, "extra_parts": "screws", "parts_cost_eur": 4.9})
         page = self.get("/orders/edit?id=order-1")
         self.assertIn('name="name" value="Order 1"', page)
         self.assertIn('name="extra_parts" value="screws"', page)
+        self.assertIn('name="parts_cost" value="4,90"', page)
         self.post("/orders/edit", order_id="order-1", **{**DETAILS, "name": "Order 1", "model_link": "https://example.org/a", "extra_parts": "screws"})
         order = self.store.load()[0]
         self.assertEqual((order["name"], order["model_link"], order["quantity"]), ("Order 1", "https://example.org/a", 2))

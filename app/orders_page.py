@@ -25,6 +25,7 @@ from orders import (
     Order,
     OrderStore,
     count_successful_prints,
+    mark_paid,
     order_price,
     parse_order_form,
     web_link,
@@ -42,7 +43,8 @@ PATH_RESTORE = "/orders/restore"
 PATH_DELETE = "/orders/delete"
 PATH_ASSIGN = "/orders/assign"
 PATH_REMOVE_PRINT = "/orders/remove-print"
-POST_PATHS = (PATH_UPDATE, PATH_HIDE, PATH_RESTORE, PATH_DELETE, PATH_ASSIGN, PATH_REMOVE_PRINT)
+PATH_PAY = "/orders/pay"
+POST_PATHS = (PATH_UPDATE, PATH_HIDE, PATH_RESTORE, PATH_DELETE, PATH_ASSIGN, PATH_REMOVE_PRINT, PATH_PAY)
 
 MAX_LISTED_PRINTS = 30  # newest prints that can be selected in an order
 
@@ -55,6 +57,7 @@ ERROR_TEXTS = {
     "first_name": "Der Vorname darf nicht leer sein.",
     "status": "Unbekannter Status.",
     "price": "Der Preis ist ungültig. Beispiel: 2,50",
+    "parts_cost": "Die Kosten der Zusatzteile sind ungültig. Beispiel: 4,90",
     "model_link": "Der Link ist ungültig. Beispiel: https://www.printables.com/model/3161-3d-benchy",
     "quantity": "Die Anzahl muss eine Zahl von 1 bis 99 sein.",
     "prints_needed": "Die Zahl der nötigen Drucke muss von 1 bis 99 sein.",
@@ -67,7 +70,7 @@ ERROR_TEXTS = {
 # In the order in which the groups appear on the page
 STATUS_LABELS = {STATUS_IN_PROGRESS: "In Arbeit", STATUS_OPEN: "Offen", STATUS_PRINTED: "Gedruckt"}
 
-_COST_WARNING = "Unvollständig: Der Spulenpreis in Spoolman oder das verbrauchte Filament fehlt."
+_COST_WARNING = "Unvollständig: Es fehlt ein Spulenpreis in Spoolman, das verbrauchte Filament oder der zugeordnete Druck."
 
 _URL_IN_TEXT = re.compile(r"(https?://[^\s<>\"']+)", re.IGNORECASE)
 
@@ -118,6 +121,7 @@ _CSS = """
   .parts input[type=text] { flex: 1; min-width: 180px; }
   .parts label, .parts span { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; }
   .order .parts label:has(input:checked) { color: #fdba74; font-weight: 700; }
+  .order .parts label input[type=text] { flex: none; width: 76px; min-width: 0; margin: 0; padding: 5px 8px; background: #111827; border-color: #4b5563; }
   .controls { display: grid; gap: 8px; align-content: start; }
   .controls label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .controls select, .controls input[type=text] { width: 120px; }
@@ -132,6 +136,7 @@ _CSS = """
   .person > summary .muted { flex: 1; min-width: 90px; }
   .person-order { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 5px 14px 5px 38px; font-size: 0.9rem; }
   .person-order:last-child { padding-bottom: 11px; }
+  .person > form { padding: 2px 14px 12px 38px; }
   .person-order > :first-child { flex: 1; min-width: 140px; overflow-wrap: anywhere; }
   .prints { grid-column: 1 / -1; border-top: 1px solid rgba(255, 255, 255, .12); padding-top: 9px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-size: 0.9rem; }
   .print, .assign { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 0; }
@@ -216,7 +221,8 @@ def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]
     path : str
         One of `POST_PATHS`.
     params : mapping of str to sequence of str
-        Decoded form data with the order ID in ``order_id``.
+        Decoded form data with the order ID in ``order_id``. `PATH_PAY` accepts
+        several IDs.
     load_priced_jobs : callable
         Returns the prints from the job log with their cost. Only called to assign
         a print. May raise `PricesUnavailable`.
@@ -234,6 +240,8 @@ def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]
             store.update(order_id, parse_order_form(form))
         elif path == PATH_DELETE:
             store.delete(order_id)
+        elif path == PATH_PAY:
+            store.modify(lambda orders: mark_paid(orders, params.get("order_id", ())))
         elif path == PATH_ASSIGN:
             job = next((job for job in load_priced_jobs() if job.key == form.get("print_key")), None)
             if job is None:
@@ -412,7 +420,7 @@ def _render_people(people: Sequence[PersonSummary]) -> str:
     if not people:
         return ""
     total_due = sum(person.due_eur for person in people)
-    due_html = f' <span class="muted">· {_format_number(total_due)} € zu zahlen</span>' if total_due else ""
+    due_html = f' <span class="muted">· {format_number(total_due)} € zu zahlen</span>' if total_due else ""
     cards = "".join(_render_person(person) for person in people)
     return f'<details class="group" data-key="group:people"><summary>Pro Person ({len(people)}){due_html}</summary>{cards}</details>'
 
@@ -421,21 +429,33 @@ def _render_person(person: PersonSummary) -> str:
     """Render the amounts of one person, which open the list of orders."""
     badges = []
     if person.due_eur:
-        is_incomplete = any(_is_cost_incomplete(order) for order in person.orders if order.get("status") == STATUS_PRINTED and not order.get("paid"))
+        is_incomplete = any(_is_cost_incomplete(order) for order in person.due_orders)
         warning = f' <span title="{_COST_WARNING}">⚠️</span>' if is_incomplete else ""
-        badges.append(f'<span class="badge due">{_format_number(person.due_eur)} € zu zahlen{warning}</span>')
+        badges.append(f'<span class="badge due">{format_number(person.due_eur)} € zu zahlen{warning}</span>')
     if person.unpriced:
         badges.append(f'<span class="badge due">{person.unpriced} ohne Preis</span>')
     if person.upcoming_eur:
-        badges.append(f'<span class="badge" title="Bisher bekannter Preis der Aufträge, die noch nicht gedruckt sind">{_format_number(person.upcoming_eur)} € noch nicht gedruckt</span>')
+        badges.append(f'<span class="badge" title="Bisher bekannter Preis der Aufträge, die noch nicht gedruckt sind">{format_number(person.upcoming_eur)} € noch nicht gedruckt</span>')
     if person.paid_eur:
-        badges.append(f'<span class="badge settled">{_format_number(person.paid_eur)} € bezahlt</span>')
+        badges.append(f'<span class="badge settled">{format_number(person.paid_eur)} € bezahlt</span>')
     count = f"{len(person.orders)} {'Auftrag' if len(person.orders) == 1 else 'Aufträge'}"
     rows = "".join(_render_person_order(order) for order in person.orders)
     return (
         f'<details class="person" data-key="person:{html.escape(person.key, quote=True)}"><summary><strong>{html.escape(person.name)}</strong>'
-        f'<span class="muted">{count}</span>{"".join(badges)}</summary>{rows}</details>'
+        f'<span class="muted">{count}</span>{"".join(badges)}</summary>{rows}{_render_pay_button(person)}</details>'
     )
+
+
+def _render_pay_button(person: PersonSummary) -> str:
+    """Render a button that marks the due orders of a person as paid, after a question."""
+    if not person.due_orders:
+        return ""
+    count = len(person.due_orders)
+    question = f"{count} {'gedruckten Auftrag' if count == 1 else 'gedruckte Aufträge'} von {person.name} ({format_number(person.due_eur)} €) als bezahlt markieren?"
+    if person.unpriced:
+        question += f" Ohne Preis: {person.unpriced}."
+    ids = "".join(f'<input type="hidden" name="order_id" value="{html.escape(order["id"], quote=True)}">' for order in person.due_orders)
+    return f'<form class="keep-position" method="post" action="{PATH_PAY}" data-confirm="{html.escape(question, quote=True)}">{ids}<button type="submit">Alles bezahlt</button></form>'
 
 
 def _render_person_order(order: Order) -> str:
@@ -446,7 +466,7 @@ def _render_person_order(order: Order) -> str:
     else:
         name_html = f'<span><a class="jump" href="#{html.escape(order["id"], quote=True)}">{name}</a></span>'
     price = order_price(order)
-    price_text = "ohne Preis" if price is None else f"{_format_number(price)} €"
+    price_text = "ohne Preis" if price is None else f"{format_number(price)} €"
     if price is not None and _is_cost_incomplete(order):
         price_text += f' <span title="{_COST_WARNING}">⚠️</span>'
     status = STATUS_LABELS.get(order.get("status", STATUS_OPEN), "")
@@ -455,8 +475,11 @@ def _render_person_order(order: Order) -> str:
 
 
 def _is_cost_incomplete(order: Order) -> bool:
-    """Tell whether the price comes from prints and one of their costs is incomplete."""
-    return order.get("price_eur") is None and not all(entry["cost_is_complete"] for entry in order.get("prints", ()))
+    """Tell whether the calculated price of an order is too low because something is missing."""
+    if order.get("price_eur") is not None or order_price(order) is None:
+        return False
+    entries = order.get("prints", ())
+    return not all(entry["cost_is_complete"] for entry in entries) or (order.get("status") == STATUS_PRINTED and not entries)
 
 
 def _render_groups(orders: Sequence[Order], unassigned_jobs: Sequence[PrintJob]) -> str:
@@ -483,9 +506,11 @@ def _render_order(order: Order, unassigned_jobs: Sequence[PrintJob]) -> str:
     order_id = html.escape(order["id"], quote=True)
     status = order.get("status", STATUS_OPEN)
     price = order.get("price_eur")
-    price_text = "" if price is None else _format_number(price)
+    price_text = "" if price is None else format_number(price)
+    parts_cost = order.get("parts_cost_eur")
+    parts_cost_text = "" if parts_cost is None else format_number(parts_cost)
     automatic_price = order_price({**order, "price_eur": None})
-    price_hint = "" if automatic_price is None else f"auto {_format_number(automatic_price)}"
+    price_hint = "" if automatic_price is None else f"auto {format_number(automatic_price)}"
     suggestions = print_matching.list_suggestions(order, unassigned_jobs)
     options = "".join(f'<option value="{key}"{" selected" if key == status else ""}>{label}</option>' for key, label in STATUS_LABELS.items())
     material = order.get("color_material")
@@ -507,12 +532,13 @@ def _render_order(order: Order, unassigned_jobs: Sequence[PrintJob]) -> str:
       {_render_model(order)}{_render_text("Anmerkung", order.get("note"))}
       <div class="parts"><span>Zusatzteile:</span>
         <input type="text" name="extra_parts" value="{html.escape(order.get("extra_parts", ""), quote=True)}" aria-label="Zusatzteile" placeholder="z. B. Lampenkit oder Schrauben" maxlength="{MAX_PARTS_LENGTH}" autocomplete="off">
+        <label>Kosten (€) <input type="text" name="parts_cost" value="{parts_cost_text}" placeholder="0,00" title="Kommt zu den Kosten der Drucke dazu" inputmode="decimal" autocomplete="off"></label>
         <label><input type="checkbox" name="parts_to_order"{" checked" if order.get("parts_to_order") else ""}> noch bestellen</label>
       </div>
     </form>
     <div class="controls">
       <label>Status <select name="status" form="form-{order_id}">{options}</select></label>
-      <label>Preis (€) <input type="text" name="price" form="form-{order_id}" value="{price_text}" placeholder="{price_hint}" title="Leer: Kosten der zugeordneten Drucke" inputmode="decimal" autocomplete="off"></label>
+      <label>Preis (€) <input type="text" name="price" form="form-{order_id}" value="{price_text}" placeholder="{price_hint}" title="Leer: Kosten der Drucke und der Zusatzteile. Ein eigener Preis gilt für alles zusammen." inputmode="decimal" autocomplete="off"></label>
       <label title="Der Auftrag ist gedruckt, sobald so viele Drucke gelungen sind">Drucke nötig <input type="text" name="prints_needed" form="form-{order_id}" value="{int(order.get("prints_needed", 1))}" inputmode="numeric" maxlength="2" autocomplete="off"></label>
       <label>Bezahlt <input type="checkbox" name="paid" form="form-{order_id}"{" checked" if order.get("paid") else ""}></label>
       <div class="buttons">{_render_button(PATH_HIDE, order_id, "Ausblenden")}<a href="{PATH_EDIT}?id={quote(order["id"], safe="")}">Bearbeiten</a></div>
@@ -530,7 +556,7 @@ def _render_prints(order: Order, suggestions: Sequence[PrintJob], unassigned_job
         warning = "" if entry["cost_is_complete"] else f' <span title="{_COST_WARNING}">⚠️</span>'
         rows.append(
             f'<form class="print keep-position" method="post" action="{PATH_REMOVE_PRINT}"><span>{html.escape(entry["name"])}</span>'
-            f'<span class="muted">{html.escape(_format_print_time(entry["start"]))}{failed} · {entry["grams"]:.0f} g</span><span>{_format_number(entry["cost_eur"])} €{warning}</span>'
+            f'<span class="muted">{html.escape(_format_print_time(entry["start"]))}{failed} · {entry["grams"]:.0f} g</span><span>{format_number(entry["cost_eur"])} €{warning}</span>'
             f'<input type="hidden" name="order_id" value="{order_id}"><input type="hidden" name="print_key" value="{html.escape(entry["key"], quote=True)}">'
             '<button type="submit" title="Der Druck wird danach nicht mehr automatisch zugeordnet">Entfernen</button></form>'
         )
@@ -570,7 +596,7 @@ def _render_summary(order: Order, has_suggestions: bool) -> str:
     price = order_price(order)
     if price is not None:
         warning = f' <span title="{_COST_WARNING}">⚠️</span>' if _is_cost_incomplete(order) else ""
-        badges.append(f'<span class="badge">{_format_number(price)} €{warning}</span>')
+        badges.append(f'<span class="badge">{format_number(price)} €{warning}</span>')
     if order.get("paid"):
         badges.append('<span class="badge">bezahlt</span>')
     return f'<summary><strong>{html.escape(order["name"])}</strong><span class="short" title="{short}">{short}</span>{"".join(badges)}</summary>'
@@ -623,8 +649,19 @@ def _render_text(label: str, text: str | None) -> str:
     return f'<div class="text"><b>{label}:</b> {"".join(parts)}</div>'
 
 
-def _format_number(value: float) -> str:
-    """Format an amount with two decimals and a comma."""
+def format_number(value: float) -> str:
+    """Format an amount with two decimals and a comma.
+
+    Parameters
+    ----------
+    value : float
+        Amount in EUR.
+
+    Returns
+    -------
+    str
+        For example ``2,50``. The unit is not included.
+    """
     return f"{value:.2f}".replace(".", ",")
 
 

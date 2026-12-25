@@ -412,8 +412,9 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
     form : mapping of str to str
         Values of ``name``, ``first_name``, ``status``, ``price`` (EUR, comma or
         point), ``paid``, ``prints_needed`` (optional), ``extra_parts`` (parts
-        that are not printed) and ``parts_to_order``. With an empty price, the
-        cost of the assigned prints is the price. ``paid`` and
+        that are not printed), ``parts_cost`` (EUR, like the price) and
+        ``parts_to_order``. With an empty price, the assigned prints and the
+        parts make up the price. ``paid`` and
         ``parts_to_order`` are only present if their box is checked, as usual in
         HTML forms.
 
@@ -434,14 +435,6 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
     status = form.get("status", "")
     if status not in STATUSES:
         raise InvalidOrderInput("status")
-    price_text = form.get("price", "").replace("€", "").strip()
-    price = None
-    if price_text:
-        if not _PRICE.fullmatch(price_text):
-            raise InvalidOrderInput("price")
-        price = float(price_text.replace(",", "."))
-        if price > MAX_PRICE:
-            raise InvalidOrderInput("price")
     prints_needed = {}
     if "prints_needed" in form:
         number = form["prints_needed"].strip()
@@ -452,7 +445,7 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
         "name": name,
         "first_name": first_name,
         "status": status,
-        "price_eur": price,
+        "price_eur": _parse_amount(form, "price"),
         "paid": "paid" in form,
         **prints_needed,
         **_parse_parts(form),
@@ -466,8 +459,8 @@ def parse_order_details(form: Mapping[str, str]) -> Order:
     ----------
     form : mapping of str to str
         Values of ``name``, ``first_name``, ``model_link``, ``description``,
-        ``color_material``, ``quantity`` (pieces), ``note``, ``extra_parts`` and
-        ``parts_to_order``. Only ``first_name`` and ``quantity`` are required.
+        ``color_material``, ``quantity`` (pieces), ``note``, ``extra_parts``,
+        ``parts_cost`` (EUR) and ``parts_to_order``. Only ``first_name`` and ``quantity`` are required.
 
     Returns
     -------
@@ -555,13 +548,53 @@ def order_price(order: Order) -> float | None:
     -------
     float or None
         The price that was entered by hand, otherwise the cost of the assigned
-        prints, in EUR. None if there is neither.
+        prints and of the extra parts, in EUR. None if nothing is known.
     """
     if order.get("price_eur") is not None:
         return order["price_eur"]
-    if not order.get("prints"):
+    parts_cost = order.get("parts_cost_eur")
+    if not order.get("prints") and parts_cost is None:
         return None
-    return round(sum(entry["cost_eur"] for entry in order["prints"]), 2)
+    return round(sum(entry["cost_eur"] for entry in order.get("prints", ())) + (parts_cost or 0.0), 2)
+
+
+def mark_paid(orders: Iterable[Order], order_ids: Iterable[str]) -> int:
+    """Mark several orders as paid.
+
+    Parameters
+    ----------
+    orders : iterable of dict
+        All stored orders. Changed in place.
+    order_ids : iterable of str
+        IDs of the orders. Those that are not printed, already paid or deleted
+        are skipped.
+
+    Returns
+    -------
+    int
+        Number of changed orders.
+    """
+    ids = set(order_ids)
+    due_orders = [order for order in orders if order["id"] in ids and is_due(order)]
+    for order in due_orders:
+        order["paid"] = True
+    return len(due_orders)
+
+
+def is_due(order: Order) -> bool:
+    """Tell whether an order is printed but not paid.
+
+    Parameters
+    ----------
+    order : dict
+        A stored order.
+
+    Returns
+    -------
+    bool
+        False for deleted orders.
+    """
+    return order.get("status") == STATUS_PRINTED and not order.get("paid") and not order.get("deleted")
 
 
 def find_order_by_id(orders: Iterable[Order], order_id: str) -> Order:
@@ -811,11 +844,22 @@ def _parse_first_name(form: Mapping[str, str]) -> str:
 
 
 def _parse_parts(form: Mapping[str, str]) -> Order:
-    """Return the parts that are not printed and whether they must be ordered."""
+    """Return the parts that are not printed, their cost and whether they must be ordered."""
     return {
         "extra_parts": " ".join(form.get("extra_parts", "").split())[:MAX_PARTS_LENGTH],
+        "parts_cost_eur": _parse_amount(form, "parts_cost"),
         "parts_to_order": "parts_to_order" in form,
     }
+
+
+def _parse_amount(form: Mapping[str, str], field: str) -> float | None:
+    """Return an amount in EUR, or None if the field is empty."""
+    text = form.get(field, "").replace("€", "").strip()
+    if not text:
+        return None
+    if not _PRICE.fullmatch(text) or float(text.replace(",", ".")) > MAX_PRICE:
+        raise InvalidOrderInput(field)
+    return float(text.replace(",", "."))
 
 
 def _parse_quantity(text: str) -> int | None:
@@ -842,6 +886,7 @@ def _new_order(request: Order, used_keys: set[str]) -> Order:
         "price_eur": None,
         "paid": False,
         "extra_parts": request.get("extra_parts", ""),
+        "parts_cost_eur": request.get("parts_cost_eur"),
         "parts_to_order": request.get("parts_to_order", False),
         "hidden": False,
         "prints_needed": 1,

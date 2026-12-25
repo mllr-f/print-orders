@@ -175,10 +175,11 @@ The order is "In Arbeit" after the first print and "Gedruckt" as soon as the num
 in "Drucke nötig" is reached (1 by default). If you set the status by hand, it stays
 until the next print is assigned.
 
-The price is the cost of all assigned prints, unless you enter another one. The cost
+The price is the cost of all assigned prints plus the cost of the extra parts, unless
+you enter another one. A price that you enter covers everything. The cost of a print
 is stored when a print is assigned, so later price changes in Spoolman do not alter
-it. If a cost is marked with ⚠️, the price of the spool or the used filament is
-missing.
+it. A cost is marked with ⚠️ if the price of the spool or the used filament is
+missing, or if a printed order has costs for parts but no assigned print.
 
 New prints are assigned when you open one of the pages. If Spoolman does not answer,
 this is done on a later visit.
@@ -197,6 +198,8 @@ this is done on a later visit.
 Upper and lower case do not matter. If two people have the same first name, change
 one of them in the order, for example to `Alex B`. Hidden orders only count if they
 are printed, deleted ones never count.
+
+"Alles bezahlt" marks all printed orders of a person as paid.
 
 ## Data and privacy
 

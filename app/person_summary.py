@@ -3,7 +3,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from orders import STATUS_PRINTED, Order, order_price
+from orders import STATUS_PRINTED, Order, is_due, order_price
 
 UNKNOWN_NAME = "Ohne Namen"
 
@@ -20,20 +20,22 @@ class PersonSummary:
         First name as written in the newest order.
     orders : tuple of dict
         The orders that count, newest first.
+    due_orders : tuple of dict
+        Those of them that are printed but not paid.
     due_eur : float
-        Price of the printed orders that are not paid, in EUR.
+        Price of the due orders, in EUR.
     upcoming_eur : float
         Price known so far of the unpaid orders that are not printed yet, in EUR.
     paid_eur : float
         Price of the paid orders, in EUR.
     unpriced : int
-        Number of printed and unpaid orders without a price. They are missing in
-        `due_eur`.
+        Number of due orders without a price. They are missing in `due_eur`.
     """
 
     key: str
     name: str
     orders: tuple[Order, ...]
+    due_orders: tuple[Order, ...]
     due_eur: float
     upcoming_eur: float
     paid_eur: float
@@ -73,16 +75,16 @@ def _person_key(order: Order) -> str:
 
 def _summarize(key: str, group: list[Order]) -> PersonSummary:
     """Add up the orders of one person, given with the newest one first."""
-    unpaid = [order for order in group if not order.get("paid")]
-    printed = [order for order in unpaid if order.get("status") == STATUS_PRINTED]
+    due_orders = tuple(order for order in group if is_due(order))
     return PersonSummary(
         key=key,
         name=" ".join(str(group[0].get("first_name", "")).split()) or UNKNOWN_NAME,
         orders=tuple(group),
-        due_eur=_total(printed),
-        upcoming_eur=_total(order for order in unpaid if order.get("status") != STATUS_PRINTED),
+        due_orders=due_orders,
+        due_eur=_total(due_orders),
+        upcoming_eur=_total(order for order in group if not order.get("paid") and order.get("status") != STATUS_PRINTED),
         paid_eur=_total(order for order in group if order.get("paid")),
-        unpriced=sum(1 for order in printed if order_price(order) is None),
+        unpriced=sum(1 for order in due_orders if order_price(order) is None),
     )
 
 

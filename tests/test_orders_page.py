@@ -53,8 +53,17 @@ class FormTest(unittest.TestCase):
         values = orders.parse_order_form({**FORM, "extra_parts": "x" * 999})
         self.assertEqual((len(values["extra_parts"]), values["parts_to_order"]), (orders.MAX_PARTS_LENGTH, False))
 
+    def test_cost_of_parts(self) -> None:
+        for text, expected in {"": None, "4,90": 4.9, "0": 0.0}.items():
+            with self.subTest(text=text):
+                self.assertEqual(orders.parse_order_form({**FORM, "parts_cost": text})["parts_cost_eur"], expected)
+        for text in ("-1", "abc", "99999"):
+            with self.subTest(text=text), self.assertRaises(orders.InvalidOrderInput) as caught:
+                orders.parse_order_form({**FORM, "price": "1", "parts_cost": text})
+            self.assertEqual(caught.exception.field, "parts_cost")
+
     def test_every_error_has_a_text(self) -> None:
-        self.assertLessEqual({"name", "first_name", "status", "price", "missing", "storage"}, set(orders_page.ERROR_TEXTS))
+        self.assertLessEqual({"name", "first_name", "status", "price", "parts_cost", "prints_needed", "missing", "storage"}, set(orders_page.ERROR_TEXTS))
 
 
 class RenderTest(unittest.TestCase):
@@ -214,6 +223,17 @@ class HttpTest(HttpServerTestCase):
                              (orders.ImportStatus(waiting=7, list_is_full=True), "200 Aufträge nicht erledigt")):
             self.store.import_status = status
             self.assertIn(text, self.get("/orders"))
+
+    def test_pay_several_orders(self) -> None:
+        self.store.add_new([_request(number) for number in range(3, 6)])
+        for order_id, changes in {"order-1": {"status": "printed", "hidden": True}, "order-2": {"status": "printed"}, "order-3": {"status": "in_progress"}, "order-4": {"status": "printed"}}.items():
+            self.store.update(order_id, changes)
+        body = urllib.parse.urlencode([("order_id", order_id) for order_id in ("order-1", "order-2", "order-3", "unknown")]).encode()
+        for _ in range(2):
+            with urllib.request.urlopen(self.base + "/orders/pay", body, timeout=5) as response:
+                self.assertEqual(response.url, self.base + "/orders")
+            self.assertEqual([order["paid"] for order in self.store.load()], [True, True, False, False, False])
+        self.assertEqual(self.post("/orders/pay")[0], "/orders")
 
     def test_idle_connection_does_not_block_others(self) -> None:
         with socket.create_connection(self.address, timeout=5):

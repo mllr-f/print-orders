@@ -45,6 +45,12 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(self._only(_order(1, "Alex", prints=[_print(1.234), _print(2.0)])).due_eur, 3.23)
         self.assertEqual(self._only(_order(1, "Alex", price=5.0, prints=[_print(1.234)])).due_eur, 5.0)
 
+    def test_cost_of_parts_is_added_to_the_prints(self) -> None:
+        self.assertEqual(self._only(_order(1, "Alex", prints=[_print(1.23)], parts_cost_eur=4.9)).due_eur, 6.13)
+        self.assertEqual(self._only(_order(1, "Alex", price=5.0, prints=[_print(1.23)], parts_cost_eur=4.9)).due_eur, 5.0)
+        self.assertEqual(self._only(_order(1, "Alex", "open", parts_cost_eur=4.9)).upcoming_eur, 4.9)
+        self.assertEqual(self._only(_order(1, "Alex", prints=[_print(1.23)], parts_cost_eur=None)).due_eur, 1.23)
+
     def test_missing_price_is_counted_but_free_is_not(self) -> None:
         person = self._only(_order(1, "Alex"), _order(2, "Alex", price=0.0), _order(3, "Alex", "open"), _order(4, "Alex", paid=True))
         self.assertEqual((person.due_eur, person.unpriced), (0, 1))
@@ -89,6 +95,19 @@ class RenderTest(unittest.TestCase):
     def test_incomplete_cost_is_marked(self) -> None:
         self.assertEqual(self._page(_order(1, "Alex", prints=[_print(1.0, complete=False)])).count("⚠️"), 4)
         self.assertNotIn("⚠️", self._page(_order(1, "Alex", price=1.0)))
+
+    def test_parts_without_a_print_are_marked_only_if_printed(self) -> None:
+        self.assertIn("⚠️", self._page(_order(1, "Alex", parts_cost_eur=4.9)))
+        for order in (_order(1, "Alex", "open", parts_cost_eur=4.9), _order(1, "Alex"), _order(1, "Alex", parts_cost_eur=4.9, prints=[_print(1.0)])):
+            with self.subTest(order=order):
+                self.assertNotIn("⚠️", self._page(order))
+
+    def test_pay_button_covers_exactly_the_due_orders(self) -> None:
+        page = self._page(_order(1, "Alex", price=1.5), _order(2, "Alex", hidden=True), _order(3, "Alex", "open", 9.0), _order(4, "Alex", price=2.0, paid=True))
+        form = page.split('action="/orders/pay"')[1].split("</form>")[0]
+        self.assertIn("2 gedruckte Aufträge von Alex (1,50 €) als bezahlt markieren? Ohne Preis: 1.", form)
+        self.assertEqual([number for number in range(1, 5) if f'value="order-{number}"' in form], [1, 2])
+        self.assertNotIn("/orders/pay", self._page(_order(1, "Alex", "open", 9.0), _order(2, "Alex", price=2.0, paid=True)))
 
     def test_names_are_escaped(self) -> None:
         attack = '"><script>alert(1)</script>'

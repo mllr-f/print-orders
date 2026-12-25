@@ -5,7 +5,7 @@ import logging
 from collections.abc import Mapping, Sequence
 
 from orders import MAX_NAME_LENGTH, MAX_PARTS_LENGTH, MAX_QUANTITY, MAX_TEXT_LENGTH, InvalidOrderInput, Order, OrderStore, parse_order_details
-from orders_page import ERROR_MISSING, ERROR_STORAGE, PATH_EDIT, PATH_NEW, render_document, render_error
+from orders_page import ERROR_MISSING, ERROR_STORAGE, PATH_EDIT, PATH_NEW, format_number, render_document, render_error
 
 LOGGER = logging.getLogger(__name__)
 
@@ -42,7 +42,9 @@ def open_form(store: OrderStore, path: str, order_id: str) -> str | None:
     order = next((order for order in orders if order["id"] == order_id), None)
     if order is None:
         return None
-    return _render_form(path, {**order, "order_id": order_id}, orders, error)
+    parts_cost = order.get("parts_cost_eur")
+    values = {**order, "order_id": order_id, "parts_cost": "" if parts_cost is None else format_number(parts_cost)}
+    return _render_form(path, values, orders, error)
 
 
 def handle_form_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]]) -> str | None:
@@ -124,8 +126,10 @@ def _render_form(path: str, values: Mapping[str, object], orders: Sequence[Order
       <input type="text" name="color_material" value="{value("color_material")}" maxlength="{MAX_TEXT_LENGTH}" autocomplete="off"></label>
     <label>Anmerkung
       <textarea name="note" maxlength="{MAX_TEXT_LENGTH}">{value("note")}</textarea></label>
-    <label>Zusatzteile, die nicht gedruckt werden
+    <div class="row"><label>Zusatzteile, die nicht gedruckt werden
       <input type="text" name="extra_parts" value="{value("extra_parts")}" maxlength="{MAX_PARTS_LENGTH}" placeholder="z. B. Lampenkit oder Schrauben" autocomplete="off"></label>
+      <label>Kosten (€)
+        <input type="text" name="parts_cost" value="{value("parts_cost")}" placeholder="0,00" inputmode="decimal" autocomplete="off"></label></div>
     <label class="check"><input type="checkbox" name="parts_to_order"{" checked" if values.get("parts_to_order") else ""}> Zusatzteile noch bestellen</label>
     <div><button type="submit" class="primary">{"Anlegen" if path == PATH_NEW else "Speichern"}</button></div>
   </form>"""
