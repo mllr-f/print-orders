@@ -29,6 +29,7 @@ from orders import (
     parse_order_form,
     web_link,
 )
+from person_summary import PersonSummary, summarize_people
 from print_matching import PrintJob
 
 LOGGER = logging.getLogger(__name__)
@@ -121,6 +122,17 @@ _CSS = """
   .controls label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .controls select, .controls input[type=text] { width: 120px; }
   .badge.suggestion { background: #1e3a8a; color: #dbeafe; }
+  .badge.due { background: #7f1d1d; color: #fecaca; }
+  .badge.settled { background: #14532d; color: #bbf7d0; }
+  .person { background: #1f2937; border: 1px solid #374151; border-radius: 10px; margin-bottom: 7px; }
+  .person > summary { cursor: pointer; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 9px 14px; list-style: none; }
+  .person > summary::-webkit-details-marker { display: none; }
+  .person > summary::before { content: '\\25B8'; color: #c3c9d3; width: 10px; }
+  .person[open] > summary::before { content: '\\25BE'; }
+  .person > summary .muted { flex: 1; min-width: 90px; }
+  .person-order { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 5px 14px 5px 38px; font-size: 0.9rem; }
+  .person-order:last-child { padding-bottom: 11px; }
+  .person-order > :first-child { flex: 1; min-width: 140px; overflow-wrap: anywhere; }
   .prints { grid-column: 1 / -1; border-top: 1px solid rgba(255, 255, 255, .12); padding-top: 9px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-size: 0.9rem; }
   .print, .assign { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 0; }
   .print > span:first-child { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
@@ -175,6 +187,15 @@ _JS = """
     window.scrollTo(0, Number(sessionStorage.getItem(scrollKey)));
     sessionStorage.removeItem(scrollKey);
   }
+  document.querySelectorAll('a.jump').forEach(function (link) {
+    link.addEventListener('click', function (event) {
+      var order = document.getElementById(link.getAttribute('href').slice(1));
+      if (!order) { return; }
+      event.preventDefault();
+      for (var part = order; part; part = part.parentElement.closest('details')) { part.open = true; }
+      order.scrollIntoView({ block: 'center' });
+    });
+  });
   document.querySelectorAll('button.copy').forEach(function (button) {
     button.addEventListener('click', function () {
       var input = button.parentElement.querySelector('input');
@@ -340,7 +361,7 @@ def render_orders_page(
         content = "".join(_render_hidden_order(order) for order in hidden) or '<div class="empty">Keine ausgeblendeten Aufträge.</div>'
         side_link = '<a class="side" href="/orders">← Zurück zu den Aufträgen</a>'
     else:
-        content = _render_groups(visible, print_matching.list_unassigned(orders, jobs))
+        content = _render_people(summarize_people(orders)) + _render_groups(visible, print_matching.list_unassigned(orders, jobs))
         side_link = f'<a class="primary" href="{PATH_NEW}">+ Neuer Auftrag</a><a class="side" href="/orders?hidden=1">Ausgeblendete ({len(hidden)})</a>'
     body = f'<div class="top"><h1>Aufträge</h1>{render_navigation("orders", open_count)}{side_link}</div>{render_error(error)}{render_import_notice(import_status)}{content}'
     return render_document("Aufträge", body, _JS)
@@ -384,6 +405,58 @@ def render_error(error: str) -> str:
         HTML of the message. Empty for unknown codes.
     """
     return f'<div class="error" role="alert">{html.escape(ERROR_TEXTS[error])}</div>' if error in ERROR_TEXTS else ""
+
+
+def _render_people(people: Sequence[PersonSummary]) -> str:
+    """Render the amounts per person in a section that is closed at first."""
+    if not people:
+        return ""
+    total_due = sum(person.due_eur for person in people)
+    due_html = f' <span class="muted">· {_format_number(total_due)} € zu zahlen</span>' if total_due else ""
+    cards = "".join(_render_person(person) for person in people)
+    return f'<details class="group" data-key="group:people"><summary>Pro Person ({len(people)}){due_html}</summary>{cards}</details>'
+
+
+def _render_person(person: PersonSummary) -> str:
+    """Render the amounts of one person, which open the list of orders."""
+    badges = []
+    if person.due_eur:
+        is_incomplete = any(_is_cost_incomplete(order) for order in person.orders if order.get("status") == STATUS_PRINTED and not order.get("paid"))
+        warning = f' <span title="{_COST_WARNING}">⚠️</span>' if is_incomplete else ""
+        badges.append(f'<span class="badge due">{_format_number(person.due_eur)} € zu zahlen{warning}</span>')
+    if person.unpriced:
+        badges.append(f'<span class="badge due">{person.unpriced} ohne Preis</span>')
+    if person.upcoming_eur:
+        badges.append(f'<span class="badge" title="Bisher bekannter Preis der Aufträge, die noch nicht gedruckt sind">{_format_number(person.upcoming_eur)} € noch nicht gedruckt</span>')
+    if person.paid_eur:
+        badges.append(f'<span class="badge settled">{_format_number(person.paid_eur)} € bezahlt</span>')
+    count = f"{len(person.orders)} {'Auftrag' if len(person.orders) == 1 else 'Aufträge'}"
+    rows = "".join(_render_person_order(order) for order in person.orders)
+    return (
+        f'<details class="person" data-key="person:{html.escape(person.key, quote=True)}"><summary><strong>{html.escape(person.name)}</strong>'
+        f'<span class="muted">{count}</span>{"".join(badges)}</summary>{rows}</details>'
+    )
+
+
+def _render_person_order(order: Order) -> str:
+    """Render one line with status and price, linked to the order if it is on the page."""
+    name = html.escape(order["name"])
+    if order.get("hidden"):
+        name_html = f'<span>{name} <span class="muted">(ausgeblendet)</span></span>'
+    else:
+        name_html = f'<span><a class="jump" href="#{html.escape(order["id"], quote=True)}">{name}</a></span>'
+    price = order_price(order)
+    price_text = "ohne Preis" if price is None else f"{_format_number(price)} €"
+    if price is not None and _is_cost_incomplete(order):
+        price_text += f' <span title="{_COST_WARNING}">⚠️</span>'
+    status = STATUS_LABELS.get(order.get("status", STATUS_OPEN), "")
+    paid = "bezahlt" if order.get("paid") else "nicht bezahlt"
+    return f'<div class="person-order">{name_html}<span class="muted">{status} · {paid}</span><span>{price_text}</span></div>'
+
+
+def _is_cost_incomplete(order: Order) -> bool:
+    """Tell whether the price comes from prints and one of their costs is incomplete."""
+    return order.get("price_eur") is None and not all(entry["cost_is_complete"] for entry in order.get("prints", ()))
 
 
 def _render_groups(orders: Sequence[Order], unassigned_jobs: Sequence[PrintJob]) -> str:
@@ -496,8 +569,7 @@ def _render_summary(order: Order, has_suggestions: bool) -> str:
         badges.append(f'<span class="badge">{count_successful_prints(order)} von {int(order.get("prints_needed", 1))} gedruckt</span>')
     price = order_price(order)
     if price is not None:
-        is_incomplete = order.get("price_eur") is None and not all(entry["cost_is_complete"] for entry in order["prints"])
-        warning = f' <span title="{_COST_WARNING}">⚠️</span>' if is_incomplete else ""
+        warning = f' <span title="{_COST_WARNING}">⚠️</span>' if _is_cost_incomplete(order) else ""
         badges.append(f'<span class="badge">{_format_number(price)} €{warning}</span>')
     if order.get("paid"):
         badges.append('<span class="badge">bezahlt</span>')

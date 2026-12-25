@@ -183,6 +183,21 @@ missing.
 New prints are assigned when you open one of the pages. If Spoolman does not answer,
 this is done on a later visit.
 
+## Amounts per person
+
+"Pro Person" at the top of the orders tab adds up the prices for every first name:
+
+| Label | Orders |
+| --- | --- |
+| zu zahlen | Printed, not paid |
+| noch nicht gedruckt | Not printed and not paid. Only the price known so far |
+| bezahlt | Marked as paid, printed or not |
+| ohne Preis | Number of printed and unpaid orders without a price |
+
+Upper and lower case do not matter. If two people have the same first name, change
+one of them in the order, for example to `Alex B`. Hidden orders only count if they
+are printed, deleted ones never count.
+
 ## Data and privacy
 
 | Location | Content |
