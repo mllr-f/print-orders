@@ -99,7 +99,6 @@ _CSS = """
   .order[open] > summary::before { content: '\\25BE'; }
   .order > summary strong { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .short { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c3c9d3; font-size: 0.88rem; }
-  .order[open] > summary strong, .order[open] > summary .short { white-space: normal; overflow-wrap: anywhere; }
   .badge { flex: none; border-radius: 999px; padding: 2px 9px; font-size: 0.78rem; font-weight: 600; background: rgba(0, 0, 0, .28); }
   .badge.to-order { background: #7c2d12; color: #fed7aa; }
   .body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 4px 16px 14px; }
@@ -110,6 +109,9 @@ _CSS = """
   .order.in_progress { background: #33301f; border-color: #5c5327; border-left-color: #facc15; }
   .order.printed { background: #24473a; border-color: #3a6f58; border-left-color: #6ee7b7; }
   .order.printed.paid { background: #142c22; border-color: #1d4a37; border-left-color: #15803d; }
+  .specs { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 26px; margin: 8px 0; }
+  .specs span { color: #c3c9d3; font-size: 0.85rem; }
+  .specs strong { color: #f3f4f6; font-size: 1rem; margin-left: 8px; overflow-wrap: anywhere; }
   .name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
   .name label { display: inline-flex; align-items: center; gap: 12px; font-size: 0.85rem; }
   .name label:first-child { flex: 1; min-width: 200px; }
@@ -515,6 +517,8 @@ def _render_order(order: Order, unassigned_jobs: Sequence[PrintJob]) -> str:
     automatic_price = order_price({**order, "price_eur": None})
     price_hint = "" if automatic_price is None else f"auto {format_number(automatic_price)}"
     suggestions = print_matching.list_suggestions(order, unassigned_jobs)
+    material = order.get("color_material")
+    material_html = f"<span>Farbe / Material: <strong>{html.escape(material)}</strong></span>" if material else ""
     options = "".join(f'<option value="{key}"{" selected" if key == status else ""}>{label}</option>' for key, label in STATUS_LABELS.items())
     return f"""
   <details class="order {html.escape(status, quote=True)}{" paid" if order.get("paid") else ""}" id="{order_id}" data-key="order:{order_id}">
@@ -527,6 +531,7 @@ def _render_order(order: Order, unassigned_jobs: Sequence[PrintJob]) -> str:
         <label>Für: <input type="text" name="first_name" value="{html.escape(order.get("first_name", ""), quote=True)}" maxlength="40" autocomplete="off"></label>
         <span class="muted">{_format_time(order.get("submitted_at", ""))}</span>
       </div>
+      <div class="specs"><span>Stückzahl: <strong>{int(order.get("quantity", 1))}</strong></span>{material_html}</div>
       {_render_model(order)}{_render_text("Anmerkung", order.get("note"))}
       <div class="parts"><span>Zusatzteile:</span>
         <input type="text" name="extra_parts" value="{html.escape(order.get("extra_parts", ""), quote=True)}" aria-label="Zusatzteile" placeholder="z. B. Lampenkit oder Schrauben" maxlength="{MAX_PARTS_LENGTH}" autocomplete="off">

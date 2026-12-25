@@ -107,6 +107,12 @@ class RenderTest(unittest.TestCase):
         for text in ("Order 1", "Alex · 3 Stück · red, PLA", "2,50 €", "noch bestellen", "bezahlt"):
             self.assertIn(text, summary)
 
+    def test_opened_order_shows_quantity_and_material(self) -> None:
+        page = self._page(_request(1, color_material="red, PLA", quantity=3), _request(2))
+        self.assertIn("Stückzahl: <strong>3</strong>", page)
+        self.assertEqual(page.count("Farbe / Material: "), 1)
+        self.assertIn("Farbe / Material: <strong>red, PLA</strong>", page)
+
     def test_empty_error_and_unknown_error(self) -> None:
         self.assertIn("Noch keine Aufträge", self._page())
         self.assertIn("Der Preis ist ungültig", self._page(error="price"))
