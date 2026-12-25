@@ -15,16 +15,17 @@ import threading
 import time
 import unicodedata
 import urllib.request
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import unquote, urlsplit
 
 LOGGER = logging.getLogger(__name__)
 
 Order = dict[str, Any]
+Result = TypeVar("Result")
 
 STATUS_OPEN = "open"
 STATUS_IN_PROGRESS = "in_progress"
@@ -46,6 +47,7 @@ REPLACE_PAUSE = 0.05  # s
 MAX_TEXT_LENGTH = 2000  # characters per answer
 MAX_NAME_LENGTH = 40  # characters, keeps names short enough to type as a print name
 MAX_QUANTITY = 99  # pieces, same limit as in the form
+MAX_PRINTS_NEEDED = 99  # prints per order
 MAX_PRICE = 10_000  # EUR, catches typing errors
 MAX_PARTS_LENGTH = 300  # characters
 
@@ -269,8 +271,13 @@ class OrderStore:
         """
         with self._lock:
             orders = self._read()
-            order = _find_order(orders, order_id)
+            order = find_order_by_id(orders, order_id)
+            previous_status = order.get("status")
             order.update(changes)
+            if order.get("status") != previous_status:
+                order["status_is_automatic"] = False
+            elif "prints_needed" in changes and order.get("status_is_automatic"):
+                refresh_status(order)
             if "name" in changes:
                 used_keys = {name_match_key(o["name"]) for o in orders if o is not order and not o.get("deleted")}
                 order["name"] = _unique_name(changes["name"], used_keys)
@@ -298,7 +305,7 @@ class OrderStore:
         """
         with self._lock:
             orders = self._read()
-            order = _find_order(orders, order_id)
+            order = find_order_by_id(orders, order_id)
             if not order.get("hidden"):
                 raise KeyError(order_id)
             position = orders.index(order)
@@ -307,6 +314,33 @@ class OrderStore:
             else:
                 orders[position] = {"id": order_id, "name": "", "deleted": True}
             self._write(orders)
+
+    def modify(self, change: Callable[[list[Order]], Result]) -> Result:
+        """Change several orders in one step.
+
+        Parameters
+        ----------
+        change : callable
+            Gets all stored orders, including deleted ones, and changes them in
+            place. If it raises, nothing is stored.
+
+        Returns
+        -------
+        object
+            Return value of `change`.
+
+        Raises
+        ------
+        ValueError
+            If the existing file is damaged.
+        OSError
+            If the file cannot be read or written.
+        """
+        with self._lock:
+            orders = self._read()
+            result = change(orders)
+            self._write(orders)
+            return result
 
     def _read(self) -> list[Order]:
         """Read the order file without locking."""
@@ -377,8 +411,9 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
     ----------
     form : mapping of str to str
         Values of ``name``, ``first_name``, ``status``, ``price`` (EUR, comma or
-        point), ``paid``, ``extra_parts`` (parts that are not printed) and
-        ``parts_to_order``. An empty price removes the price. ``paid`` and
+        point), ``paid``, ``prints_needed`` (optional), ``extra_parts`` (parts
+        that are not printed) and ``parts_to_order``. With an empty price, the
+        cost of the assigned prints is the price. ``paid`` and
         ``parts_to_order`` are only present if their box is checked, as usual in
         HTML forms.
 
@@ -407,12 +442,19 @@ def parse_order_form(form: Mapping[str, str]) -> Order:
         price = float(price_text.replace(",", "."))
         if price > MAX_PRICE:
             raise InvalidOrderInput("price")
+    prints_needed = {}
+    if "prints_needed" in form:
+        number = form["prints_needed"].strip()
+        if not re.fullmatch(r"[0-9]{1,2}", number) or not 1 <= int(number) <= MAX_PRINTS_NEEDED:
+            raise InvalidOrderInput("prints_needed")
+        prints_needed = {"prints_needed": int(number)}
     return {
         "name": name,
         "first_name": first_name,
         "status": status,
         "price_eur": price,
         "paid": "paid" in form,
+        **prints_needed,
         **_parse_parts(form),
     }
 
@@ -461,6 +503,91 @@ def parse_order_details(form: Mapping[str, str]) -> Order:
         "note": text("note"),
         **_parse_parts(form),
     }
+
+
+def refresh_status(order: Order) -> None:
+    """Set the status from the assigned prints.
+
+    An order that has been marked as printed by hand is not changed. The order is
+    changed in place, and ``status_is_automatic`` remembers who set the status.
+
+    Parameters
+    ----------
+    order : dict
+        A stored order.
+    """
+    if order.get("status") == STATUS_PRINTED and not order.get("status_is_automatic"):
+        return
+    if count_successful_prints(order) >= order.get("prints_needed", 1):
+        status = STATUS_PRINTED
+    else:
+        status = STATUS_IN_PROGRESS if order.get("prints") else STATUS_OPEN
+    if status != order.get("status"):
+        order["status"] = status
+        order["status_is_automatic"] = True
+
+
+def count_successful_prints(order: Order) -> int:
+    """Count the assigned prints that did not fail.
+
+    Parameters
+    ----------
+    order : dict
+        A stored order.
+
+    Returns
+    -------
+    int
+        Number of prints.
+    """
+    return sum(1 for entry in order.get("prints", ()) if entry["succeeded"])
+
+
+def order_price(order: Order) -> float | None:
+    """Return what an order costs.
+
+    Parameters
+    ----------
+    order : dict
+        A stored order.
+
+    Returns
+    -------
+    float or None
+        The price that was entered by hand, otherwise the cost of the assigned
+        prints, in EUR. None if there is neither.
+    """
+    if order.get("price_eur") is not None:
+        return order["price_eur"]
+    if not order.get("prints"):
+        return None
+    return round(sum(entry["cost_eur"] for entry in order["prints"]), 2)
+
+
+def find_order_by_id(orders: Iterable[Order], order_id: str) -> Order:
+    """Return the order with an ID.
+
+    Parameters
+    ----------
+    orders : iterable of dict
+        Stored orders.
+    order_id : str
+        ID of the order.
+
+    Returns
+    -------
+    dict
+        The same object as in `orders`.
+
+    Raises
+    ------
+    KeyError
+        If there is no such order or if it has been deleted.
+    """
+    for order in orders:
+        if order["id"] == order_id and not order.get("deleted"):
+            return order
+    raise KeyError(order_id)
 
 
 def web_link(link: str) -> str:
@@ -691,14 +818,6 @@ def _parse_parts(form: Mapping[str, str]) -> Order:
     }
 
 
-def _find_order(orders: Iterable[Order], order_id: str) -> Order:
-    """Return the order with this ID or raise KeyError. Deleted ones do not count."""
-    for order in orders:
-        if order["id"] == order_id and not order.get("deleted"):
-            return order
-    raise KeyError(order_id)
-
-
 def _parse_quantity(text: str) -> int | None:
     """Return the number of pieces, or None if it is not valid."""
     if not re.fullmatch(r"[0-9]{1,2}", text) or not 1 <= int(text) <= MAX_QUANTITY:
@@ -725,6 +844,7 @@ def _new_order(request: Order, used_keys: set[str]) -> Order:
         "extra_parts": request.get("extra_parts", ""),
         "parts_to_order": request.get("parts_to_order", False),
         "hidden": False,
+        "prints_needed": 1,
         "prints": [],
     }
 

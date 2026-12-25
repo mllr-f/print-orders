@@ -15,6 +15,7 @@ from pathlib import Path
 import order_form
 import orders
 import orders_page
+import print_matching
 
 JOBS_PATH = os.environ.get("JOBS_PATH", "/app/data/jobs.jsonl")
 SETTINGS_PATH = os.environ.get("SETTINGS_PATH", "/app/data/cost_settings.json")
@@ -156,8 +157,9 @@ def fetch_spools():
         return {}
 
 
-def parse_jobs(kwh_price, printer_watts):
-    spools = fetch_spools()
+def parse_jobs(kwh_price, printer_watts, spools=None):
+    if spools is None:
+        spools = fetch_spools()
     saved_projects = load_projects()
     hidden_jobs = load_hidden_jobs()
     rows = []
@@ -245,6 +247,70 @@ def parse_jobs(kwh_price, printer_watts):
 
     rows.reverse()
     return rows
+
+
+def load_print_jobs(spools):
+    """Return the visible prints of the history for the orders tab.
+
+    Parameters
+    ----------
+    spools : dict
+        Result of `fetch_spools`. With an empty one, the costs are incomplete.
+
+    Returns
+    -------
+    list of PrintJob
+        Without prints that have no valid start time.
+    """
+    jobs = []
+    for row in parse_jobs(*load_settings(), spools):
+        start = _parse_start(row["start"])
+        if start is None or row["hidden"]:
+            continue
+        jobs.append(print_matching.PrintJob(
+            key=row["job_key"],
+            name=row["name"],
+            start=row["start"],
+            finished_at=(start + timedelta(seconds=row["duration_sec"])).astimezone(),
+            succeeded=row["status"] == "FINISH",
+            grams=row["grams"],
+            cost_eur=row["total_cost"],
+            cost_is_complete=not row["missing_price"] and row["grams"] > 0,
+        ))
+    return jobs
+
+
+def load_priced_print_jobs():
+    """Return the visible prints with their cost.
+
+    Raises
+    ------
+    PricesUnavailable
+        If Spoolman does not answer or has no spools.
+    """
+    spools = fetch_spools()
+    if not spools:
+        raise print_matching.PricesUnavailable
+    return load_print_jobs(spools)
+
+
+def assign_new_prints():
+    """Assign new prints to the orders with the same name.
+
+    Runs before a page is shown. Spoolman is only asked if there is something to
+    assign. Problems are logged, so that the page still works.
+    """
+    logger = logging.getLogger(__name__)
+    try:
+        if not print_matching.find_matches(ORDER_STORE.load(), load_print_jobs({})):
+            return
+        jobs = load_priced_print_jobs()
+        count = ORDER_STORE.modify(lambda stored_orders: print_matching.assign_matches(stored_orders, jobs))
+        logger.info("Assigned %d print(s) to orders", count)
+    except print_matching.PricesUnavailable:
+        logger.warning("Prints are not assigned yet because Spoolman does not answer")
+    except (OSError, ValueError) as error:
+        logger.error("Cannot assign prints: %s", error)
 
 
 import re as _re
@@ -500,12 +566,13 @@ class Handler(BaseHTTPRequestHandler):
     def send_orders_page(self, qs):
         """Answer with the orders tab. A damaged order file is shown as an error."""
         error = qs.get("error", [""])[0]
+        assign_new_prints()
         try:
-            all_orders = ORDER_STORE.load()
+            all_orders, jobs = ORDER_STORE.load(), load_print_jobs({})
         except (OSError, ValueError) as load_error:
             logging.getLogger(__name__).error("Cannot load orders: %s", load_error)
-            all_orders, error = [], orders_page.ERROR_STORAGE
-        self.send_page(orders_page.render_orders_page(all_orders, show_hidden="hidden" in qs, error=error, import_status=ORDER_STORE.import_status))
+            all_orders, jobs, error = [], [], orders_page.ERROR_STORAGE
+        self.send_page(orders_page.render_orders_page(all_orders, show_hidden="hidden" in qs, error=error, import_status=ORDER_STORE.import_status, jobs=jobs))
 
     def send_page(self, page):
         """Answer with an HTML page."""
@@ -566,7 +633,7 @@ class Handler(BaseHTTPRequestHandler):
             reset_all_history()
             redirect_to = "/"
         elif self.path in orders_page.POST_PATHS:
-            redirect_to = orders_page.handle_post(ORDER_STORE, self.path, params)
+            redirect_to = orders_page.handle_post(ORDER_STORE, self.path, params, load_priced_print_jobs)
         elif self.path == "/project":
             job_key = params.get("job_key", [""])[0]
             if job_key:
@@ -634,6 +701,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_page(page)
             return
 
+        assign_new_prints()
         kwh_price, printer_watts = load_settings()
         all_rows = parse_jobs(kwh_price, printer_watts)
         visible_rows = [r for r in all_rows if not r["hidden"]]

@@ -150,6 +150,39 @@ Anyone who has the CSV link can read the requests. Keep it out of git, issues an
 screenshots. To leave a field out of the CSV, set `exported: false` for it in the
 script before you run it.
 
+## Assigning prints to orders
+
+A finished print is assigned to an order automatically if it has the same name.
+Bambu Studio names a print `<project>_<plate>`, so there are two ways:
+
+- **Save the project (3mf) under the name of the order.** All its plates are then
+  assigned to the order, whatever they are called. Use this for several plates.
+- **Give the plate the name of the order**, for example in someone else's project.
+  A number at the end is allowed.
+
+Case, punctuation and `.gcode.3mf` do not matter. If the name of the order is a
+single word, both names must be equal, because `Box` would also match
+`Box_with_text`. Otherwise the order shows "passender Druck?" and you can assign the
+print there. If several orders match, the longest name wins.
+
+Only successful prints that ended after the request are assigned automatically, and
+none to orders that are hidden or both printed and paid. Prints that you have hidden
+in the history are ignored. In an opened order you can assign any other print, also a
+failed one, and remove wrong ones. A removed print is not assigned automatically
+again.
+
+The order is "In Arbeit" after the first print and "Gedruckt" as soon as the number
+in "Drucke nötig" is reached (1 by default). If you set the status by hand, it stays
+until the next print is assigned.
+
+The price is the cost of all assigned prints, unless you enter another one. The cost
+is stored when a print is assigned, so later price changes in Spoolman do not alter
+it. If a cost is marked with ⚠️, the price of the spool or the used filament is
+missing.
+
+New prints are assigned when you open one of the pages. If Spoolman does not answer,
+this is done on a later visit.
+
 ## Data and privacy
 
 | Location | Content |

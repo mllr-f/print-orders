@@ -7,11 +7,29 @@ links become clickable.
 import html
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from urllib.parse import quote, urlsplit
 
-from orders import MAX_NEW_ORDERS_PER_IMPORT, MAX_PARTS_LENGTH, MAX_UNFINISHED_ORDERS, POLL_INTERVAL, STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_PRINTED, ImportStatus, InvalidOrderInput, Order, OrderStore, parse_order_form, web_link
+import print_matching
+from orders import (
+    MAX_NEW_ORDERS_PER_IMPORT,
+    MAX_PARTS_LENGTH,
+    MAX_UNFINISHED_ORDERS,
+    POLL_INTERVAL,
+    STATUS_IN_PROGRESS,
+    STATUS_OPEN,
+    STATUS_PRINTED,
+    ImportStatus,
+    InvalidOrderInput,
+    Order,
+    OrderStore,
+    count_successful_prints,
+    order_price,
+    parse_order_form,
+    web_link,
+)
+from print_matching import PrintJob
 
 LOGGER = logging.getLogger(__name__)
 
@@ -21,10 +39,16 @@ PATH_UPDATE = "/orders/update"
 PATH_HIDE = "/orders/hide"
 PATH_RESTORE = "/orders/restore"
 PATH_DELETE = "/orders/delete"
-POST_PATHS = (PATH_UPDATE, PATH_HIDE, PATH_RESTORE, PATH_DELETE)
+PATH_ASSIGN = "/orders/assign"
+PATH_REMOVE_PRINT = "/orders/remove-print"
+POST_PATHS = (PATH_UPDATE, PATH_HIDE, PATH_RESTORE, PATH_DELETE, PATH_ASSIGN, PATH_REMOVE_PRINT)
+
+MAX_LISTED_PRINTS = 30  # newest prints that can be selected in an order
 
 ERROR_STORAGE = "storage"
 ERROR_MISSING = "missing"
+ERROR_PRINT = "print"
+ERROR_SPOOLMAN = "spoolman"
 ERROR_TEXTS = {
     "name": "Der Auftragsname braucht mindestens einen Buchstaben oder eine Ziffer.",
     "first_name": "Der Vorname darf nicht leer sein.",
@@ -32,12 +56,17 @@ ERROR_TEXTS = {
     "price": "Der Preis ist ungültig. Beispiel: 2,50",
     "model_link": "Der Link ist ungültig. Beispiel: https://www.printables.com/model/3161-3d-benchy",
     "quantity": "Die Anzahl muss eine Zahl von 1 bis 99 sein.",
+    "prints_needed": "Die Zahl der nötigen Drucke muss von 1 bis 99 sein.",
     ERROR_MISSING: "Diesen Auftrag gibt es nicht mehr.",
+    ERROR_PRINT: "Dieser Druck kann nicht zugeordnet werden. Er gehört schon zu einem Auftrag oder steht nicht mehr in der Historie.",
+    ERROR_SPOOLMAN: "Spoolman antwortet nicht. Ohne die Filamentpreise lassen sich die Kosten nicht speichern. Versuche es später noch einmal.",
     ERROR_STORAGE: "Die Auftragsdatei kann nicht gelesen oder geschrieben werden. Details stehen im Log.",
 }
 
 # In the order in which the groups appear on the page
 STATUS_LABELS = {STATUS_IN_PROGRESS: "In Arbeit", STATUS_OPEN: "Offen", STATUS_PRINTED: "Gedruckt"}
+
+_COST_WARNING = "Unvollständig: Der Spulenpreis in Spoolman oder das verbrauchte Filament fehlt."
 
 _URL_IN_TEXT = re.compile(r"(https?://[^\s<>\"']+)", re.IGNORECASE)
 
@@ -91,6 +120,12 @@ _CSS = """
   .controls { display: grid; gap: 8px; align-content: start; }
   .controls label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .controls select, .controls input[type=text] { width: 120px; }
+  .badge.suggestion { background: #1e3a8a; color: #dbeafe; }
+  .prints { grid-column: 1 / -1; border-top: 1px solid rgba(255, 255, 255, .12); padding-top: 9px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-size: 0.9rem; }
+  .print, .assign { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 0; }
+  .print > span:first-child { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
+  .print button { padding: 2px 8px; }
+  .assign select { flex: 1; min-width: 0; max-width: 520px; }
   .name input, .facts input, .parts input[type=text] { background: transparent; border-color: transparent; padding-left: 4px; margin-left: -5px; }
   .order:hover .name input, .order:hover .facts input, .order:hover .parts input[type=text], .name input:focus, .facts input:focus, .parts input[type=text]:focus { background: #111827; border-color: #4b5563; }
   input[type=checkbox] { width: 18px; height: 18px; }
@@ -123,6 +158,9 @@ _JS = """
     sessionStorage.setItem(scrollKey, window.scrollY);
     form.requestSubmit();
   });
+  document.querySelectorAll('form.keep-position').forEach(function (form) {
+    form.addEventListener('submit', function () { sessionStorage.setItem(scrollKey, window.scrollY); });
+  });
   // Saving reloads the page, so opened parts and the position are kept for this browser tab.
   document.querySelectorAll('details[data-key]').forEach(function (part) {
     var key = 'orders:' + part.dataset.key;
@@ -147,7 +185,7 @@ _JS = """
 """
 
 
-def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]]) -> str:
+def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]], load_priced_jobs: Callable[[], Sequence[PrintJob]]) -> str:
     """Apply a change from the orders tab.
 
     Parameters
@@ -158,6 +196,9 @@ def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]
         One of `POST_PATHS`.
     params : mapping of str to sequence of str
         Decoded form data with the order ID in ``order_id``.
+    load_priced_jobs : callable
+        Returns the prints from the job log with their cost. Only called to assign
+        a print. May raise `PricesUnavailable`.
 
     Returns
     -------
@@ -172,10 +213,21 @@ def handle_post(store: OrderStore, path: str, params: Mapping[str, Sequence[str]
             store.update(order_id, parse_order_form(form))
         elif path == PATH_DELETE:
             store.delete(order_id)
+        elif path == PATH_ASSIGN:
+            job = next((job for job in load_priced_jobs() if job.key == form.get("print_key")), None)
+            if job is None:
+                return f"/orders?error={ERROR_PRINT}"
+            store.modify(lambda orders: print_matching.assign(orders, order_id, job))
+        elif path == PATH_REMOVE_PRINT:
+            store.modify(lambda orders: print_matching.remove(orders, order_id, form.get("print_key", "")))
         else:
             store.update(order_id, {"hidden": path == PATH_HIDE})
     except InvalidOrderInput as error:
         return f"/orders?error={error.field}"
+    except print_matching.AlreadyAssigned:
+        return f"/orders?error={ERROR_PRINT}"
+    except print_matching.PricesUnavailable:
+        return f"/orders?error={ERROR_SPOOLMAN}"
     except KeyError:
         return f"/orders?error={ERROR_MISSING}"
     except (OSError, ValueError) as error:
@@ -258,7 +310,9 @@ def render_import_notice(status: ImportStatus) -> str:
     return f'<div class="notice" role="status">{html.escape(text)}</div>'
 
 
-def render_orders_page(orders: Sequence[Order], show_hidden: bool, error: str = "", import_status: ImportStatus = ImportStatus()) -> str:
+def render_orders_page(
+    orders: Sequence[Order], show_hidden: bool, error: str = "", import_status: ImportStatus = ImportStatus(), jobs: Sequence[PrintJob] = ()
+) -> str:
     """Render the orders tab.
 
     Parameters
@@ -271,6 +325,8 @@ def render_orders_page(orders: Sequence[Order], show_hidden: bool, error: str = 
         Code from `ERROR_TEXTS`. Unknown codes are ignored.
     import_status : ImportStatus, optional
         Result of the latest import. Problems are shown above the list.
+    jobs : sequence of PrintJob, optional
+        Prints from the job log. Their cost is not used.
 
     Returns
     -------
@@ -284,7 +340,7 @@ def render_orders_page(orders: Sequence[Order], show_hidden: bool, error: str = 
         content = "".join(_render_hidden_order(order) for order in hidden) or '<div class="empty">Keine ausgeblendeten Aufträge.</div>'
         side_link = '<a class="side" href="/orders">← Zurück zu den Aufträgen</a>'
     else:
-        content = _render_groups(visible)
+        content = _render_groups(visible, print_matching.list_unassigned(orders, jobs))
         side_link = f'<a class="primary" href="{PATH_NEW}">+ Neuer Auftrag</a><a class="side" href="/orders?hidden=1">Ausgeblendete ({len(hidden)})</a>'
     body = f'<div class="top"><h1>Aufträge</h1>{render_navigation("orders", open_count)}{side_link}</div>{render_error(error)}{render_import_notice(import_status)}{content}'
     return render_document("Aufträge", body, _JS)
@@ -330,7 +386,7 @@ def render_error(error: str) -> str:
     return f'<div class="error" role="alert">{html.escape(ERROR_TEXTS[error])}</div>' if error in ERROR_TEXTS else ""
 
 
-def _render_groups(orders: Sequence[Order]) -> str:
+def _render_groups(orders: Sequence[Order], unassigned_jobs: Sequence[PrintJob]) -> str:
     """Render the visible orders by status, printed ones collapsed."""
     if not orders:
         return '<div class="empty">Noch keine Aufträge. Neue Anfragen aus dem Formular erscheinen nach etwa 10 Minuten.</div>'
@@ -339,14 +395,14 @@ def _render_groups(orders: Sequence[Order]) -> str:
         group = sorted((o for o in orders if o.get("status") == status), key=lambda o: o.get("submitted_at", ""), reverse=status == STATUS_PRINTED)
         if group:
             is_open = "" if status == STATUS_PRINTED else " open"
-            cards = "".join(_render_order(order) for order in group)
+            cards = "".join(_render_order(order, unassigned_jobs) for order in group)
             unpaid = sum(1 for order in group if not order.get("paid")) if status == STATUS_PRINTED else 0
             unpaid_html = f' <span class="muted">· {unpaid} nicht bezahlt</span>' if unpaid else ""
             parts.append(f'<details class="group" data-key="group:{status}"{is_open}><summary>{label} ({len(group)}){unpaid_html}</summary>{cards}</details>')
     return "".join(parts)
 
 
-def _render_order(order: Order) -> str:
+def _render_order(order: Order, unassigned_jobs: Sequence[PrintJob]) -> str:
     """Render one order: a short line that opens the editable details.
 
     Changes are saved as soon as a field is left.
@@ -354,13 +410,16 @@ def _render_order(order: Order) -> str:
     order_id = html.escape(order["id"], quote=True)
     status = order.get("status", STATUS_OPEN)
     price = order.get("price_eur")
-    price_text = "" if price is None else f"{price:.2f}".replace(".", ",")
+    price_text = "" if price is None else _format_number(price)
+    automatic_price = order_price({**order, "price_eur": None})
+    price_hint = "" if automatic_price is None else f"auto {_format_number(automatic_price)}"
+    suggestions = print_matching.list_suggestions(order, unassigned_jobs)
     options = "".join(f'<option value="{key}"{" selected" if key == status else ""}>{label}</option>' for key, label in STATUS_LABELS.items())
     material = order.get("color_material")
     material_html = f"<span>{html.escape(material)}</span>" if material else ""
     return f"""
   <details class="order {html.escape(status, quote=True)}{" paid" if order.get("paid") else ""}" id="{order_id}" data-key="order:{order_id}">
-    {_render_summary(order)}<div class="body">
+    {_render_summary(order, bool(suggestions))}<div class="body">
     <form class="order-form" id="form-{order_id}" method="post" action="{PATH_UPDATE}">
       <input type="hidden" name="order_id" value="{order_id}">
       <div class="name">
@@ -380,22 +439,66 @@ def _render_order(order: Order) -> str:
     </form>
     <div class="controls">
       <label>Status <select name="status" form="form-{order_id}">{options}</select></label>
-      <label>Preis (€) <input type="text" name="price" form="form-{order_id}" value="{price_text}" inputmode="decimal" autocomplete="off"></label>
+      <label>Preis (€) <input type="text" name="price" form="form-{order_id}" value="{price_text}" placeholder="{price_hint}" title="Leer: Kosten der zugeordneten Drucke" inputmode="decimal" autocomplete="off"></label>
+      <label title="Der Auftrag ist gedruckt, sobald so viele Drucke gelungen sind">Drucke nötig <input type="text" name="prints_needed" form="form-{order_id}" value="{int(order.get("prints_needed", 1))}" inputmode="numeric" maxlength="2" autocomplete="off"></label>
       <label>Bezahlt <input type="checkbox" name="paid" form="form-{order_id}"{" checked" if order.get("paid") else ""}></label>
       <div class="buttons">{_render_button(PATH_HIDE, order_id, "Ausblenden")}<a href="{PATH_EDIT}?id={quote(order["id"], safe="")}">Bearbeiten</a></div>
-    </div></div>
+    </div>{_render_prints(order, suggestions, unassigned_jobs)}</div>
   </details>"""
 
 
-def _render_summary(order: Order) -> str:
+def _render_prints(order: Order, suggestions: Sequence[PrintJob], unassigned_jobs: Sequence[PrintJob]) -> str:
+    """Render the assigned prints and the selection to assign another one."""
+    order_id = html.escape(order["id"], quote=True)
+    entries = order.get("prints", ())
+    rows = []
+    for entry in entries:
+        failed = "" if entry["succeeded"] else " · abgebrochen"
+        warning = "" if entry["cost_is_complete"] else f' <span title="{_COST_WARNING}">⚠️</span>'
+        rows.append(
+            f'<form class="print keep-position" method="post" action="{PATH_REMOVE_PRINT}"><span>{html.escape(entry["name"])}</span>'
+            f'<span class="muted">{html.escape(_format_print_time(entry["start"]))}{failed} · {entry["grams"]:.0f} g</span><span>{_format_number(entry["cost_eur"])} €{warning}</span>'
+            f'<input type="hidden" name="order_id" value="{order_id}"><input type="hidden" name="print_key" value="{html.escape(entry["key"], quote=True)}">'
+            '<button type="submit" title="Der Druck wird danach nicht mehr automatisch zugeordnet">Entfernen</button></form>'
+        )
+    suggested_keys = {job.key for job in suggestions}
+    others = [job for job in unassigned_jobs if job.key not in suggested_keys]
+    options = _render_print_options("Passt vielleicht", suggestions) + _render_print_options("Letzte Drucke", others)
+    selection = (
+        f'<form class="assign keep-position" method="post" action="{PATH_ASSIGN}"><input type="hidden" name="order_id" value="{order_id}">'
+        f'<select name="print_key" aria-label="Druck" required><option value="">Druck auswählen …</option>{options}</select><button type="submit">Zuordnen</button></form>'
+        if options
+        else ""
+    )
+    progress = f"<span>Drucke: {count_successful_prints(order)} von {int(order.get('prints_needed', 1))}</span>"
+    return f'<div class="prints">{progress}{"".join(rows)}{selection}</div>'
+
+
+def _render_print_options(label: str, jobs: Sequence[PrintJob]) -> str:
+    """Render the newest prints as a group of a selection list."""
+    options = "".join(
+        f'<option value="{html.escape(job.key, quote=True)}">{html.escape(_format_print_time(job.start))} · {html.escape(job.name)}{"" if job.succeeded else " (abgebrochen)"}</option>'
+        for job in jobs[:MAX_LISTED_PRINTS]
+    )
+    return f'<optgroup label="{label}">{options}</optgroup>' if options else ""
+
+
+def _render_summary(order: Order, has_suggestions: bool) -> str:
     """Render the line that is visible while an order is closed."""
     facts = [order.get("first_name", ""), f"{int(order.get('quantity', 1))} Stück", order.get("color_material", "")]
     short = html.escape(" · ".join(fact for fact in facts if fact), quote=True)
     badges = []
     if order.get("parts_to_order"):
         badges.append('<span class="badge to-order">noch bestellen</span>')
-    if order.get("price_eur") is not None:
-        badges.append(f'<span class="badge">{order["price_eur"]:.2f} €</span>'.replace(".", ","))
+    if has_suggestions:
+        badges.append('<span class="badge suggestion">passender Druck?</span>')
+    if order.get("prints") and order.get("status") != STATUS_PRINTED:
+        badges.append(f'<span class="badge">{count_successful_prints(order)} von {int(order.get("prints_needed", 1))} gedruckt</span>')
+    price = order_price(order)
+    if price is not None:
+        is_incomplete = order.get("price_eur") is None and not all(entry["cost_is_complete"] for entry in order["prints"])
+        warning = f' <span title="{_COST_WARNING}">⚠️</span>' if is_incomplete else ""
+        badges.append(f'<span class="badge">{_format_number(price)} €{warning}</span>')
     if order.get("paid"):
         badges.append('<span class="badge">bezahlt</span>')
     return f'<summary><strong>{html.escape(order["name"])}</strong><span class="short" title="{short}">{short}</span>{"".join(badges)}</summary>'
@@ -446,6 +549,19 @@ def _render_text(label: str, text: str | None) -> str:
         escaped = html.escape(part, quote=True)
         parts.append(f'<a href="{escaped}" target="_blank" rel="noopener noreferrer">{escaped}</a>' if _URL_IN_TEXT.fullmatch(part) else escaped)
     return f'<div class="text"><b>{label}:</b> {"".join(parts)}</div>'
+
+
+def _format_number(value: float) -> str:
+    """Format an amount with two decimals and a comma."""
+    return f"{value:.2f}".replace(".", ",")
+
+
+def _format_print_time(start: str) -> str:
+    """Shorten the local start time of a print to day, month and time."""
+    try:
+        return datetime.strptime(start, "%Y-%m-%d %H:%M:%S").strftime("%d.%m. %H:%M")
+    except ValueError:
+        return start
 
 
 def _format_time(submitted_at: str) -> str:
