@@ -92,7 +92,7 @@ _CSS = """
   .empty { background: #1f2937; border: 1px solid #374151; border-radius: 10px; padding: 20px; }
   details.group { margin-bottom: 18px; }
   details.group > summary { cursor: pointer; font-weight: 700; padding: 6px 0 10px; }
-  .order { background: #1f2937; border: 1px solid #374151; border-left: 5px solid #6b7280; border-radius: 10px; margin-bottom: 7px; }
+  .order { position: relative; background: #1f2937; border: 1px solid #374151; border-left: 5px solid #6b7280; border-radius: 10px; margin-bottom: 7px; }
   .order > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 4px 14px; padding: 9px 14px; }
   .order > summary::-webkit-details-marker { display: none; }
   .order > summary::before { content: '\\25B8'; color: #c3c9d3; width: 10px; }
@@ -103,7 +103,7 @@ _CSS = """
   .short { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c3c9d3; font-size: 0.88rem; }
   .badge { flex: none; border-radius: 999px; padding: 2px 9px; font-size: 0.78rem; font-weight: 600; background: rgba(0, 0, 0, .28); }
   .badge.to-order { background: #7c2d12; color: #fed7aa; }
-  .body { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 8px 22px; padding: 4px 16px 14px; }
+  .body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 4px 16px 14px; }
   .hidden-order { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 14px; }
   .hidden-order > div { flex: 1; min-width: 180px; }
   .danger { border-color: #b91c1c; color: #fca5a5 !important; }
@@ -122,9 +122,10 @@ _CSS = """
   .parts label, .parts span { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; }
   .order .parts label:has(input:checked) { color: #fdba74; font-weight: 700; }
   .order .parts label input[type=text] { flex: none; width: 76px; min-width: 0; margin: 0; padding: 5px 8px; background: #111827; border-color: #4b5563; }
-  .controls { display: grid; gap: 8px; align-content: start; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px 26px; }
   .controls label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .controls select, .controls input[type=text] { width: 120px; }
+  .controls select, .controls input[type=text] { width: 110px; }
+  .controls input[name=prints_needed] { width: 48px; }
   .badge.suggestion { background: #1e3a8a; color: #dbeafe; }
   .badge.due { background: #7f1d1d; color: #fecaca; }
   .badge.settled { background: #14532d; color: #bbf7d0; }
@@ -138,7 +139,7 @@ _CSS = """
   .person-order:last-child { padding-bottom: 11px; }
   .person > form { padding: 2px 14px 12px 38px; }
   .person-order > :first-child { flex: 1; min-width: 140px; overflow-wrap: anywhere; }
-  .prints { grid-column: 1 / -1; border-top: 1px solid rgba(255, 255, 255, .12); padding-top: 9px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-size: 0.9rem; }
+  .prints { border-top: 1px solid rgba(255, 255, 255, .12); padding-top: 9px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-size: 0.9rem; }
   .print, .assign { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 0; }
   .print > span:first-child { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
   .print button { padding: 2px 8px; }
@@ -149,7 +150,8 @@ _CSS = """
   button { background: transparent; color: #9ca3af; border: 1px solid #4b5563; border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 0.85rem; cursor: pointer; }
   button:hover { color: #f3f4f6; }
   .primary { background: #3b82f6; color: #fff; border: 1px solid #3b82f6; border-radius: 8px; padding: 7px 14px; font-size: 0.88rem; font-weight: 600; text-decoration: none; }
-  .buttons { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.88rem; }
+  .actions { position: absolute; top: 6px; right: 16px; display: flex; align-items: center; gap: 14px; font-size: 0.88rem; }
+  .actions button { padding: 3px 10px; }
   .details { display: grid; gap: 14px; max-width: 640px; background: #1f2937; border: 1px solid #374151; border-radius: 10px; padding: 18px; }
   .details label { display: grid; gap: 5px; font-size: 0.9rem; color: #c3c9d3; }
   .details label.check { display: flex; align-items: center; gap: 8px; }
@@ -160,7 +162,7 @@ _CSS = """
   .order .muted, .order .text b, .order .parts, .order label, .order button { color: #c3c9d3; }
   .order input { color: #f3f4f6; }
   .order input::placeholder { color: #a3abb8; }
-  @media (max-width: 700px) { body { padding: 14px; } .body { grid-template-columns: minmax(0, 1fr); } .side { margin-left: 0; }
+  @media (max-width: 700px) { body { padding: 14px; } .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 18px; } .controls select, .controls input[type=text] { width: 96px; } .controls input[name=prints_needed] { width: 48px; } .side { margin-left: 0; }
     .order > summary { flex-wrap: wrap; } .order > summary strong { max-width: 85%; } .short { flex-basis: 100%; order: 1; padding-left: 24px; } }
 """
 
@@ -518,6 +520,7 @@ def _render_order(order: Order, unassigned_jobs: Sequence[PrintJob]) -> str:
     return f"""
   <details class="order {html.escape(status, quote=True)}{" paid" if order.get("paid") else ""}" id="{order_id}" data-key="order:{order_id}">
     {_render_summary(order, bool(suggestions))}<div class="body">
+    <div class="actions"><a href="{PATH_EDIT}?id={quote(order["id"], safe="")}">Bearbeiten</a>{_render_button(PATH_HIDE, order_id, "Ausblenden")}</div>
     <form class="order-form" id="form-{order_id}" method="post" action="{PATH_UPDATE}">
       <input type="hidden" name="order_id" value="{order_id}">
       <div class="name">
@@ -541,7 +544,6 @@ def _render_order(order: Order, unassigned_jobs: Sequence[PrintJob]) -> str:
       <label>Preis (€) <input type="text" name="price" form="form-{order_id}" value="{price_text}" placeholder="{price_hint}" title="Leer: Kosten der Drucke und der Zusatzteile. Ein eigener Preis gilt für alles zusammen." inputmode="decimal" autocomplete="off"></label>
       <label title="Der Auftrag ist gedruckt, sobald so viele Drucke gelungen sind">Drucke nötig <input type="text" name="prints_needed" form="form-{order_id}" value="{int(order.get("prints_needed", 1))}" inputmode="numeric" maxlength="2" autocomplete="off"></label>
       <label>Bezahlt <input type="checkbox" name="paid" form="form-{order_id}"{" checked" if order.get("paid") else ""}></label>
-      <div class="buttons">{_render_button(PATH_HIDE, order_id, "Ausblenden")}<a href="{PATH_EDIT}?id={quote(order["id"], safe="")}">Bearbeiten</a></div>
     </div>{_render_prints(order, suggestions, unassigned_jobs)}</div>
   </details>"""
 
